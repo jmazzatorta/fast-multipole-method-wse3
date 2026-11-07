@@ -664,6 +664,7 @@ def main():
     assert pmap.lbh == int(compile_data["params"]["blk_lbh"])
     max_bodies_pe = int(compile_data["params"]["max_bodies_pe"])
     mp_ent_cap = int(compile_data["params"]["mp_ent_cap"])
+    profile = int(compile_data["params"].get("PROFILE", 0))   # D28 profiling build
     rect = (pmap.width, pmap.height)          # program rectangle (W, H) in PEs
     total_pe = rect[0] * rect[1]
 
@@ -772,6 +773,7 @@ def main():
     err = None
     forces_3d = None
     tsc = None               # (H, W, NSTEP*9) u32 cycle counter log
+    prof = None              # (H, W, NSTEP*4) u32 profile counters (PROFILE = 1)
     pass_stats = {}          # pass index -> (H, W, 8) u32
     stuck_done = None        # fmm_done per PE when a step did not complete
     leaf_checkpoints = {}    # pass index -> l_leaf after that pass
@@ -798,6 +800,8 @@ def main():
                 "l_leaf": runner.get_id("ptr_l_leaf"),
                 "tsc_log": runner.get_id("ptr_tsc_log"),
             }
+            if profile:
+                sym["prof"] = runner.get_id("ptr_prof")
             print("[3/4] Pushing data...")
             # math tables (broadcast)
             for nm, keys in (("m2m", ("offsets","child_indices","v_indices")),
@@ -940,6 +944,8 @@ def main():
             # complete, and kept even if the forces d2h fails)
             tsc = d2h_per_pe_u32(runner, sym["tsc_log"], rect,
                                  len(tsc_step_names()) * 9)
+            if profile:
+                prof = d2h_per_pe_u32(runner, sym["prof"], rect, len(tsc_step_names()) * 4)
 
             # pull forces
             print("      pulling forces (d2h forces_col)...", flush=True)
@@ -970,6 +976,7 @@ def main():
                  **{f"leaf_{k}": v for k, v in leaf_checkpoints.items()},
                  **({"forces": forces_3d} if forces_3d is not None and STEP_L2P in completed else {}),
                  **({"tsc": tsc} if tsc is not None else {}),
+                 **({"prof": prof} if prof is not None else {}),
                  **({"fmm_done": stuck_done} if stuck_done is not None else {}))
         if args.defer_checks:
             print("[appliance_run] checks deferred: run --verify-only on " + run_dir)

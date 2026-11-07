@@ -33,6 +33,7 @@ param blk_lbw : u16;
 param blk_lbh : u16;
 // M2L levels L >= sweep_lmin are swept (pe.csl SWEEP M2L); tree_h + 1 = none.
 param sweep_lmin : u16;
+param PROFILE : u16 = 0;   // 1: profile counters (D28)
 const cell_size : f32 = prob_range / @as(f32, cells_per_side);
 
 // --- Memcpy streaming colors (host <-> device) ---
@@ -81,6 +82,7 @@ layout {
                 .l2l_n_entries = l2l_n_entries,
                 .mp_ent_cap = mp_ent_cap,
                 .sweep_lmin = sweep_lmin,
+                .PROFILE = PROFILE,
                 .parity = fx & 1,
                 .parity_y = fy & 1,
                 // Device barrier. Only columns 0 and 1 depend on the row.
@@ -134,6 +136,9 @@ layout {
 
     // Per-PE cycle counter log (see CYCLE COUNTER in pe.csl).
     @export_name("ptr_tsc_log", [*]u32, true);
+    if (PROFILE == 1) {
+        @export_name("ptr_prof", [*]u32, true);
+    }
 
     // Transport tables (host-built in zmp_tables.py).
     @export_name("ptr_mp_hdr", [*]u16, true);

@@ -66,6 +66,7 @@ param parity : u16;
 param parity_y : u16;
 // sweep_lmin: M2L levels L >= sweep_lmin are swept (SWEEP M2L); H + 1 = none.
 param sweep_lmin : u16;
+param PROFILE : u16 = 0;    // 1: profile counters (D28, PROFILE section); 0: none compiled
 
 // --- MODULES ---
 const cons = @import_module("constants.csl", .{
@@ -265,10 +266,12 @@ fn m2l_pair(level: u16, dxp: i16, dyp: i16, mxy: i16, src_z: u16, tn: u16,
     var dist_x : f32 = 0.0; var dist_y : f32 = 0.0; var dist_z : f32 = 0.0;
     geom.get_physical_distances(dxp, dyp, dz, cons.box_size_at_level(level),
                                 &dist_x, &dist_y, &dist_z);
+    prof_kernel_begin();
     kernels.translate_m2l(
         -dist_x, dist_y, -dist_z,
         src_exp,
         @ptrcast([*]f32, &l_target.*[tn * cons.C_BUF_SIZE]));
+    prof_kernel_end();
     return true;
 }
 
@@ -512,6 +515,12 @@ fn m2l_next() bool {
 }
 
 task consume_task() void {
+    prof_task_begin();
+    consume();
+    prof_task_end();
+}
+
+fn consume() void {
     if (sw_on == 1) {
         sw_consume();
         return;
@@ -569,7 +578,11 @@ fn pass_local_work() void {
             }
         }
     }
-    if (cur_kind == KIND_P2P) p2p_column_local();
+    if (cur_kind == KIND_P2P) {
+        prof_kernel_begin();
+        p2p_column_local();
+        prof_kernel_end();
+    }
 }
 
 // Launch the prepared pass on this PE (host launch): own sends first, then the
@@ -599,11 +612,19 @@ fn pass_complete() void {
     if (cur_kind == KIND_M2M) {
         // level-lv boxes complete at their owners: z-local lv -> lv-1
         // partials, down to level 2 (the last M2M pass, lv = 2, has no action)
-        if (lv > 2 and geom.pe_is_plane_node(pe_x, pe_y, lv) and level_held(lv)) m2m_z_local(lv);
+        if (lv > 2 and geom.pe_is_plane_node(pe_x, pe_y, lv) and level_held(lv)) {
+            prof_kernel_begin();
+            m2m_z_local(lv);
+            prof_kernel_end();
+        }
     } else if (cur_kind == KIND_L2L) {
         // the level-lv parents are now on every PE holding level lv+1 boxes:
         // z-local lv -> lv+1
-        if (geom.pe_is_plane_node(pe_x, pe_y, lv + 1) and level_held(lv + 1)) l2l_z_local(lv);
+        if (geom.pe_is_plane_node(pe_x, pe_y, lv + 1) and level_held(lv + 1)) {
+            prof_kernel_begin();
+            l2l_z_local(lv);
+            prof_kernel_end();
+        }
     }
     if (p + 1 < NPASS) {
         pass_prepare(p + 1);
@@ -791,7 +812,9 @@ fn on_rx(d: u16) void {
         if (cur_kind == KIND_M2L) queued = m2l_queue(d);
         if (!queued) {
             const b = xp.xp_slot(d);
+            prof_kernel_begin();
             pass_consume(b[0], @ptrcast([*]f32, &b[2]));
+            prof_kernel_end();
             xp.xp_release(d);
         }
     }
@@ -826,6 +849,20 @@ task lane_e_tx_task() void { on_tx(0); }
 task lane_w_tx_task() void { on_tx(1); }
 task lane_n_tx_task() void { on_tx(2); }
 task lane_s_tx_task() void { on_tx(3); }
+
+// Profile build (PROFILE = 1): these tasks are bound instead, and the timers sit in two
+// wrappers, one copy each (code size). A wrapper in the production tasks would change the
+// production program (measured, 07/11), so PROFILE = 0 binds the tasks above unchanged.
+fn on_rx_prof(d: u16) void { prof_task_begin(); on_rx(d); prof_task_end(); }
+fn on_tx_prof(d: u16) void { prof_task_begin(); on_tx(d); prof_task_end(); }
+task lane_e_rx_task_prof() void { on_rx_prof(0); }
+task lane_w_rx_task_prof() void { on_rx_prof(1); }
+task lane_n_rx_task_prof() void { on_rx_prof(2); }
+task lane_s_rx_task_prof() void { on_rx_prof(3); }
+task lane_e_tx_task_prof() void { on_tx_prof(0); }
+task lane_w_tx_task_prof() void { on_tx_prof(1); }
+task lane_n_tx_task_prof() void { on_tx_prof(2); }
+task lane_s_tx_task_prof() void { on_tx_prof(3); }
 
 // ===========================================================================
 // SWEEP M2L  (D22)
@@ -1697,6 +1734,80 @@ fn tsc_mark(step: u16, marker: u16) void {
     tsc_log[b + 2] = @as(u32, t[2]);
 }
 
+// ===========================================================================
+// PROFILE  (D28, PROFILE = 1 only: no code or buffer otherwise)
+// ===========================================================================
+// Per PE and per step (as tsc_log: 0 = P2M, 1 + p = pass p, TSC_NSTEP - 1 = L2P),
+// 4 words: [0] core cycles in the timed tasks and host entry functions: the lane rx/tx
+// tasks, consume_task, chain_step, run_*; [1] the kernel cycles inside them: M2L translations (translate_m2l only, on every path:
+// pair search and skipped empty pairs are not kernel), the consume of M2M / L2L / P2P
+// messages (including messages a filter then ignores), the local P2P, the z-local
+// M2M / L2L, P2M and L2P; [2] timed tasks; [3] kernel regions entered. Transport
+// handling = core - kernel: everything else the core does in those tasks (message
+// bookkeeping, sends, pair search, pass preparation, the barrier entry). Idle = step
+// window (tsc_log) - core: fabric waits, relays done by the microthreads, the barrier's
+// own tasks (barrier.csl, not timed), task dispatch. A task's time goes to the step
+// current when it starts; kernel regions nest (depth). The timers start a few cycles
+// before marker 0 and end after marker 2, so idle is slightly negative on a PE with no
+// gap in a step (P2M, L2P): tools/prof_report.py flags only larger deficits.
+// Plain u32 on the low 32 bits of the counter: P2M resets it, and a whole run stays far
+// below 2^32 cycles (largest span 1.18e9, 33.5 M bodies), so nothing wraps; the host
+// flags a run whose span reaches 2^32. Each timed site is inlined: kept to a few ops.
+const PROF_WORDS : u16 = if (PROFILE == 1) 4 * TSC_NSTEP else 1;
+var prof = @zeros([PROF_WORDS]u32);
+var ptr_prof : [*]u32 = &prof;
+var prof_t_in    = @zeros([3]u16);
+var prof_t_out   = @zeros([3]u16);
+var prof_k_in    = @zeros([3]u16);
+var prof_k_out   = @zeros([3]u16);
+var prof_t_step  : u16 = 0;
+var prof_k_step  : u16 = 0;
+var prof_k_depth : u16 = 0;
+var prof_phase   : u16 = 0;    // 0 P2M, 1 passes, 2 L2P
+
+fn prof_step_now() u16 {
+    if (prof_phase == 0) return 0;
+    if (prof_phase == 2) return TSC_NSTEP - 1;
+    return 1 + cur_pass;
+}
+fn prof_low32(t: *[3]u16) u32 {
+    return @as(u32, t.*[0]) | (@as(u32, t.*[1]) << 16);
+}
+fn prof_task_begin() void {
+    if (PROFILE == 1) {
+        prof_t_step = prof_step_now();
+        time_mod.get_timestamp(&prof_t_in);
+    }
+}
+fn prof_task_end() void {
+    if (PROFILE == 1) {
+        time_mod.get_timestamp(&prof_t_out);
+        const b : u16 = prof_t_step << 2;
+        prof[b] += prof_low32(&prof_t_out) - prof_low32(&prof_t_in);
+        prof[b + 2] += 1;
+    }
+}
+fn prof_kernel_begin() void {
+    if (PROFILE == 1) {
+        if (prof_k_depth == 0) {
+            prof_k_step = prof_step_now();
+            time_mod.get_timestamp(&prof_k_in);
+        }
+        prof_k_depth += 1;
+    }
+}
+fn prof_kernel_end() void {
+    if (PROFILE == 1) {
+        prof_k_depth -= 1;
+        if (prof_k_depth == 0) {
+            time_mod.get_timestamp(&prof_k_out);
+            const b : u16 = prof_k_step << 2;
+            prof[b + 1] += prof_low32(&prof_k_out) - prof_low32(&prof_k_in);
+            prof[b + 3] += 1;
+        }
+    }
+}
+
 
 // ===========================================================================
 // ENTRY POINTS  (host-mediated barriers)
@@ -1772,6 +1883,7 @@ fn clear_level_buffers() void {
 // the parents' owners by the first M2M pass).
 fn p2m_step() void {
     time_mod.enable_tsc();       // resets this PE's counter: once per run
+    prof_task_begin();           // after enable_tsc; ended by run_p2m / run_all
     kernels.m2l_init();
     tsc_mark(0, 0);
     tsc_mark(0, 1);
@@ -1781,15 +1893,19 @@ fn p2m_step() void {
     for (@range(u16, cons.ZP * max_bodies_pe * 4)) |i| {
         forces_col[i] = 0.0;
     }
+    prof_kernel_begin();
     compute_p2m_column();
     clear_level_buffers();
     m2m_z_local(cons.TREE_H);
+    prof_kernel_end();
+    if (PROFILE == 1) prof_phase = 1;
     pass_prepare(0);
     phase_signal_done(STEP_P2M);
 }
 
 export fn run_p2m() void {
     p2m_step();
+    prof_task_end();
     sys_mod.unblock_cmd_stream();
 }
 
@@ -1800,7 +1916,9 @@ fn pass_step() void {
 
 // Launch the prepared pass (the host calls this once per pass).
 export fn run_pass() void {
+    prof_task_begin();
     pass_step();
+    prof_task_end();
     sys_mod.unblock_cmd_stream();
 }
 
@@ -1809,6 +1927,7 @@ fn l2p_step() void {
     // (forces_col already holds the near field of pass P2P).
     tsc_mark(TSC_NSTEP - 1, 0);
     tsc_mark(TSC_NSTEP - 1, 1);
+    prof_kernel_begin();
     var n : u16 = 0;
     while (n < cons.ZP) {
         const blk : u16 = n * CELL_BLOCK;
@@ -1835,26 +1954,35 @@ fn l2p_step() void {
         }
         n += 1;
     }
+    prof_kernel_end();
     phase_signal_done(STEP_L2P);
 }
 
 export fn run_l2p() void {
+    if (PROFILE == 1) prof_phase = 2;
+    prof_task_begin();
     l2p_step();
+    prof_task_end();
     sys_mod.unblock_cmd_stream();
 }
 
 // Barrier released: the next step.
 task chain_step() void {
-    if (fmm_done[0] < STEP_L2P - 1) {
+    const last = fmm_done[0] >= STEP_L2P - 1;
+    if (PROFILE == 1 and last) prof_phase = 2;
+    prof_task_begin();
+    if (!last) {
         pass_step();
     } else {
         l2p_step();
     }
+    prof_task_end();
 }
 
 export fn run_all() void {
     one_launch = true;
     p2m_step();
+    prof_task_end();
     sys_mod.unblock_cmd_stream();
 }
 
@@ -1904,14 +2032,25 @@ comptime {
 
     // Transport: static routes, queues and colors are set up at comptime by
     // lane.csl (imported four times by xport.csl).
-    @bind_local_task(lane_e_rx_task, cons.lane_e_rx_id);
-    @bind_local_task(lane_e_tx_task, cons.lane_e_tx_id);
-    @bind_local_task(lane_w_rx_task, cons.lane_w_rx_id);
-    @bind_local_task(lane_w_tx_task, cons.lane_w_tx_id);
-    @bind_local_task(lane_n_rx_task, cons.lane_n_rx_id);
-    @bind_local_task(lane_n_tx_task, cons.lane_n_tx_id);
-    @bind_local_task(lane_s_rx_task, cons.lane_s_rx_id);
-    @bind_local_task(lane_s_tx_task, cons.lane_s_tx_id);
+    if (PROFILE == 1) {
+        @bind_local_task(lane_e_rx_task_prof, cons.lane_e_rx_id);
+        @bind_local_task(lane_e_tx_task_prof, cons.lane_e_tx_id);
+        @bind_local_task(lane_w_rx_task_prof, cons.lane_w_rx_id);
+        @bind_local_task(lane_w_tx_task_prof, cons.lane_w_tx_id);
+        @bind_local_task(lane_n_rx_task_prof, cons.lane_n_rx_id);
+        @bind_local_task(lane_n_tx_task_prof, cons.lane_n_tx_id);
+        @bind_local_task(lane_s_rx_task_prof, cons.lane_s_rx_id);
+        @bind_local_task(lane_s_tx_task_prof, cons.lane_s_tx_id);
+    } else {
+        @bind_local_task(lane_e_rx_task, cons.lane_e_rx_id);
+        @bind_local_task(lane_e_tx_task, cons.lane_e_tx_id);
+        @bind_local_task(lane_w_rx_task, cons.lane_w_rx_id);
+        @bind_local_task(lane_w_tx_task, cons.lane_w_tx_id);
+        @bind_local_task(lane_n_rx_task, cons.lane_n_rx_id);
+        @bind_local_task(lane_n_tx_task, cons.lane_n_tx_id);
+        @bind_local_task(lane_s_rx_task, cons.lane_s_rx_id);
+        @bind_local_task(lane_s_tx_task, cons.lane_s_tx_id);
+    }
     @bind_local_task(consume_task, cons.consume_id);
 
     @export_symbol(ptr_bodies_col, "ptr_bodies_col");
@@ -1938,6 +2077,9 @@ comptime {
     @export_symbol(ptr_pass_stats_all, "ptr_pass_stats_all");
     @export_symbol(ptr_l_leaf, "ptr_l_leaf");
     @export_symbol(ptr_tsc_log, "ptr_tsc_log");
+    if (PROFILE == 1) {
+        @export_symbol(ptr_prof, "ptr_prof");
+    }
     @export_symbol(ptr_mp_hdr, "ptr_mp_hdr");
     @export_symbol(ptr_mp_ent, "ptr_mp_ent");
 }
