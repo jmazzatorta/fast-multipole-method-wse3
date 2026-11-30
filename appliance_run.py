@@ -434,10 +434,10 @@ def expected_transport(k, max_bodies_pe):
     """(H, W, 4) expected pass_stats[0..3] of pass k (pe.csl TRANSPORT, all-
     static transport): messages consumed (slot 0), relays = straight forwards + turns
     (slot 1), own messages sent (slot 2), port arrivals incl. credits, E + W +
-    N + S (slot 3); from zmp_tables. A swept pass: pe.csl SWEEP M2L counters."""
+    N + S (slot 3); from zmp_tables. A swept pass (M2L levels, P2P): pe.csl SWEEP counters."""
     import zmp_tables as Z
     if Z.swept(k):
-        return Z.sweep_expected(k), ["stops", "sends-h", "sends-v", "recv"]
+        return Z.sweep_expected(k, max_bodies_pe), ["stops", "sends-h", "sends-v", "recv"]
     n_rx, n_tx = Z.pass_counts(k, max_bodies_pe)
     lc = Z.lane_counts(k, max_bodies_pe)
     exp = np.zeros((Z.MAP.height, Z.MAP.width, 4), dtype=np.int64)

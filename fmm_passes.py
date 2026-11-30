@@ -46,16 +46,16 @@ def rep_of(x, y, level):
 
 
 def p2p_cells(max_bodies_pe):
-    """Leaf cells per P2P message (pe.csl P2P_CELLS)."""
-    k = min(7, MSG_PAYLOAD_MAX // (1 + 4 * max_bodies_pe))
-    assert k >= 1, "max_bodies_pe too large for one cell per message"
+    """Leaf cells per P2P sweep piece (pe.csl P2P_CELLS): as many as fit a lane slot."""
+    k = MSG_PAYLOAD_MAX // (1 + 4 * max_bodies_pe)
+    assert k >= 1, "max_bodies_pe too large for one cell per piece"
     return k
 
 
 def is_sweep(pi, lmin):
-    """Is pass pi a swept M2L (pe.csl SWEEP M2L)? lmin: sweep_lmin."""
+    """Is pass pi a sweep (pe.csl SWEEP)? The swept M2L levels (lmin: sweep_lmin) and P2P."""
     name, lv = PASSES[pi]
-    return name.startswith("M2L") and lv >= lmin
+    return name == "P2P" or (name.startswith("M2L") and lv >= lmin)
 
 
 def _build_passes(h):

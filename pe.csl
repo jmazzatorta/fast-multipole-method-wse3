@@ -148,11 +148,10 @@ const CELL_BLOCK : u16 = 1 + max_bodies_pe * 4;
 const BODIES_COL_LEN : u16 = cons.ZP * CELL_BLOCK;
 export var bodies_col = @zeros([BODIES_COL_LEN]u32);
 
-// P2P pass: a message carries P2P_CELLS whole cell blocks (count + bodies), as
-// many as fit in the payload, at most 7 (3-bit zcount). fmm_passes.p2p_cells
-// must give the same number.
-const P2P_CELLS_FIT : u16 = cons.MSG_PAYLOAD_MAX / CELL_BLOCK;
-const P2P_CELLS : u16 = if (P2P_CELLS_FIT > 7) 7 else P2P_CELLS_FIT;
+// P2P sweep: a piece is P2P_CELLS whole cell blocks (count + bodies), as many as
+// fit in a lane slot. fmm_passes.p2p_cells must give the same number.
+const P2P_CELLS : u16 = cons.MSG_PAYLOAD_MAX / CELL_BLOCK;
+const P2P_NOWN : u16 = (cons.ZP + P2P_CELLS - 1) / P2P_CELLS;   // own pieces of a chunk
 
 // ===========================================================================
 // RESIDENT STATE  (leaf buffers + packed coarse levels, along Z)
@@ -185,7 +184,6 @@ var v_buf = @zeros([cons.C_BUF_SIZE]f32);
 // bodies.
 export var forces_col = @zeros([cons.ZP * max_bodies_pe * 4]f32);
 export var fmm_done = @zeros([1]u32);
-
 
 
 // ===========================================================================
@@ -291,7 +289,6 @@ fn apply_m2l(level: u16, tbx: u16, tby: u16, sbx: u16, sby: u16,
 }
 
 
-
 // ===========================================================================
 // PASSES  (transport-independent: state, local work, consume, completion)
 // ===========================================================================
@@ -311,15 +308,14 @@ fn apply_m2l(level: u16, tbx: u16, tby: u16, sbx: u16, sby: u16,
 //            sends its l to every other PE holding one of its children, which
 //            COPIES it; then every PE holding level p+1 boxes does the z-local
 //            L2L p -> p+1.
-//   P2P (pass 3H-5): every PE sends its cell body blocks (P2P_CELLS per
-//            message) to the PEs holding a neighbour cell; a PE sums the direct
-//            interactions of its cells with the cells at |dx|, |dy|, |dz| <= 1;
-//            the part with the source cells on this PE is done at begin.
+//   P2P (pass 3H-5): a sweep (SWEEP below): the cell blocks walk the 3 x 3
+//            window; a PE sums the direct interactions of its cells with the
+//            cells at |dx|, |dy|, |dz| <= 1.
 // Each message carries zcount boxes (global z indices zbase..) of the source
-// column (P2P: zcount cell blocks). The receiver decides what to do ONLY from
-// the source coordinates in the header (pass_consume).
-// An M2L pass of level L >= sweep_lmin is a sweep instead (SWEEP M2L below): no
-// table, no header, no local work.
+// column. The receiver decides what to do ONLY from the source coordinates in the
+// header (pass_consume).
+// An M2L pass of level L >= sweep_lmin, and the P2P pass, are sweeps instead (SWEEP
+// below): no table, no header, no local work.
 //
 // Life of a pass on a PE:
 //   pass_prepare(p)  at the completion of pass p-1 (run_p2m for p = 0), BEFORE
@@ -400,7 +396,7 @@ fn store_boxes(dst: [*]f32, nbase: u16, zcount: u16, payload: [*]f32, add: bool)
     }
 }
 
-// Consume one M2M, L2L or P2P message of the current pass (header already
+// Consume one M2M or L2L message of the current pass (header already
 // read). M2L messages go through the consume queue (m2l_queue); one it does
 // not take (not for this PE) is released with nothing to do.
 fn pass_consume(header: u32, payload: [*]f32) void {
@@ -425,17 +421,6 @@ fn pass_consume(header: u32, payload: [*]f32) void {
             and sx == ((pe_x >> sh) << sh) and sy == ((pe_y >> sh) << sh)) {
             const l = l_level_ptr(lv);
             store_boxes(@ptrcast([*]f32, &l.*[0]), zb - level_zbase(lv), zc, payload, false);
-        }
-    } else if (cur_kind == KIND_P2P) {
-        // P2P: own and plane-neighbour columns (the own column only from other
-        // chunks: a PE does not receive its own messages)
-        const adx : u16 = if (sx > pe_x) sx - pe_x else pe_x - sx;
-        const ady : u16 = if (sy > pe_y) sy - pe_y else pe_y - sy;
-        if (adx <= 1 and ady <= 1) {
-            const pw = @ptrcast([*]u32, payload);
-            for (@range(u16, zc)) |ci| {
-                p2p_from_cell(zb + ci, @ptrcast([*]u32, &pw[ci * CELL_BLOCK]), false);
-            }
         }
     }
 }
@@ -550,7 +535,7 @@ fn pass_prepare(pass: u16) void {
 }
 
 // Local work of the pass (no message): M2L pairs with source and target on
-// this PE, and the P2P with the source cells on this PE.
+// this PE (D17 levels; a sweep does them at stop (0, 0)).
 fn pass_local_work() void {
     if (cur_kind == KIND_M2L) {
         const lv = pass_dlevel;
@@ -569,7 +554,6 @@ fn pass_local_work() void {
             }
         }
     }
-    if (cur_kind == KIND_P2P) p2p_column_local();
 }
 
 // Launch the prepared pass on this PE (host launch): own sends first, then the
@@ -634,8 +618,8 @@ fn pass_complete() void {
 //   n_e, n_w, n_n, n_s  own entries whose first hop is E, W, N, S (stored in
 //                       this order from off; each group in table order)
 // mp_ent[e * 3 + 0..2] = dest_x, dest_y, zbase | zcount << 8 (global z). An
-// entry is split into messages of at most K_CUBES boxes (P2P: P2P_CELLS
-// cells); the payload is read IN PLACE from the pass data (no copy).
+// entry is split into messages of at most K_CUBES boxes; the payload is read IN
+// PLACE from the pass data (no copy).
 // Two send engines (E+N, W+S), one message in flight each: owed credits, then
 // relays, then own messages, each only with a credit. A final message is
 // consumed in the rx task (M2L: queued and applied in pieces by consume_task,
@@ -700,18 +684,12 @@ fn next_own(o: u16, dx: *u16, dy: *u16, hdr: *u32, payload: *[*]u32, plen: *u16)
     const w : u16 = mp_ent[eb + 2];
     const zb0 : u16 = w & 0xFF;
     const zn : u16 = w >> 8;
-    const per : u16 = if (cur_pass == PASS_P2P) P2P_CELLS else cons.K_CUBES;
     const zbase : u16 = zb0 + out_zoff[o];
     var zcount : u16 = zn - out_zoff[o];
-    if (zcount > per) zcount = per;
-    if (cur_pass == PASS_P2P) {
-        payload.* = @ptrcast([*]u32, &bodies_col[(zbase - z0) * CELL_BLOCK]);
-        plen.* = zcount * CELL_BLOCK;
-    } else {
-        const src = pass_data_ptr(cur_pass);
-        payload.* = @ptrcast([*]u32, &src[(zbase - level_zbase(pass_dlevel)) * cons.C_BUF_SIZE]);
-        plen.* = zcount * cons.C_BUF_SIZE;
-    }
+    if (zcount > cons.K_CUBES) zcount = cons.K_CUBES;
+    const src = pass_data_ptr(cur_pass);
+    payload.* = @ptrcast([*]u32, &src[(zbase - level_zbase(pass_dlevel)) * cons.C_BUF_SIZE]);
+    plen.* = zcount * cons.C_BUF_SIZE;
     dx.* = mp_ent[eb];
     dy.* = mp_ent[eb + 1];
     hdr.* = build_header(pe_x, pe_y, cur_kind, pass_dlevel, zcount, zbase);
@@ -828,10 +806,10 @@ task lane_n_tx_task() void { on_tx(2); }
 task lane_s_tx_task() void { on_tx(3); }
 
 // ===========================================================================
-// SWEEP M2L  (D22)
+// SWEEP  (M2L: D22, P2P: D30)
 // ===========================================================================
 //
-// An M2L pass of level L >= sweep_lmin, on the D17 lanes with no header, credit or
+// An M2L pass of level L >= sweep_lmin (the P2P variant at the end of this note), on the D17 lanes with no header, credit or
 // table. Every PE runs the same sequence: with z split, the z stage; then for each
 // piece (at most K_CUBES boxes of its level) the plane walk, a spanning tree of the
 // 7 x 7 window of plane offsets (49 stops, 48 edges). At stop (dx, dy) a PE holds the
@@ -879,8 +857,18 @@ task lane_s_tx_task() void { on_tx(3); }
 // sends [3] receives [4] pairs of the list, skipped ones included (as D17) [5] 0 [6]
 // done [7] protocol errors.
 //
-// Host counts: zmp_tables.sweep_expected. An offline mirror of this section, with the
-// same names, lives outside the repository (tools/sweep_device_mirror.py).
+// P2P (D30): the P2P pass is a sweep too, at the leaf level (every column holds cells),
+// over the 3 x 3 window (sw_r = 1: 9 stops, 8 edges). A piece is P2P_CELLS cell blocks
+// of the chunk (sw_boxes counts cells), walked from bodies_col. With NK > 1 two ghost
+// pieces of one cell follow, each after its own z hop into slot S: lo = the top cell of
+// chunk k-1 (up hop), hi = the bottom cell of chunk k+1 (down hop); one slot at any MB.
+// At a stop, one cell per run of consume_task: p2p_from_cell, local (skip i = j) only at
+// stop (0, 0) of an own piece. pass_stats[4] counts (target cell, source cell) pairs, as
+// before (p2p_accumulate).
+//
+// Host counts: zmp_tables.sweep_expected. Offline mirrors of this section, with the
+// same names, live outside the repository (tools/sweep_device_mirror.py, M2L;
+// tools/model/p2p_sweep_mirror.py, P2P).
 
 const DIR_E : u16 = 0;
 const DIR_W : u16 = 1;
@@ -899,6 +887,7 @@ var sw_tby : u16 = 0;
 var sw_s : u16 = 0;             // columns between holders
 var sw_px : u16 = 0;            // PEs per stop, x and y
 var sw_py : u16 = 0;
+var sw_r : i16 = 0;             // window radius: 3 (M2L), 1 (P2P)
 var sw_nown : u16 = 0;          // own pieces
 var sw_np : u16 = 0;            // all pieces
 var sw_stage : u16 = 0;         // 0 z stage, 1 walk
@@ -912,7 +901,7 @@ var dir_in_up : u16 = 0;        // chunk k-1 to k
 var dir_out_dn : u16 = 0;       // chunk k to k-1
 var dir_in_dn : u16 = 0;        // chunk k+1 to k
 var sw_ip : u16 = 0;            // current piece
-var sw_ghost : u16 = 0;         // 1: it is the ghost piece
+var sw_ghost : u16 = 0;         // 1: it is the ghost piece (P2P: 1 lo, 2 hi)
 var sw_first : u16 = 0;         // its first box,
 var sw_boxes : u16 = 0;         // its boxes,
 var sw_plen : u16 = 0;          // its words
@@ -935,7 +924,7 @@ var sc_tn : u16 = 0;            // target on this PE
 var sc_mxy : i16 = 0;           // max(|dx|, |dy|)
 
 fn pass_is_sweep(pass: u16) bool {
-    return pass_kind(pass) == KIND_M2L and pass_data_level(pass) >= sweep_lmin;
+    return pass == PASS_P2P or (pass_kind(pass) == KIND_M2L and pass_data_level(pass) >= sweep_lmin);
 }
 
 // Called by pass_prepare, after the transport. The D17 lanes are idle.
@@ -950,13 +939,22 @@ fn sw_prepare(level: u16) void {
     sw_px = sw_s << blk_lbw;
     sw_py = sw_s << blk_lbh;
     sw_nown = (sw_n + 3) >> 2;
+    sw_r = 3;
+    if (cur_kind == KIND_P2P) {
+        sw_nown = P2P_NOWN;
+        sw_r = 1;
+    }
     sw_np = sw_nown;
     p_r = xp.xp_slot(DIR_E);
     p_v = xp.xp_slot(DIR_W);
     p_t = xp.xp_slot(DIR_N);
     sw_ip = 0;
     sw_pend = 0;
-    if (SW_NK > 1) {
+    if (cur_kind == KIND_P2P) {
+        if (SW_NK > 1) sw_np += 2;
+        sw_stage = 1;
+        sw_piece_begin();
+    } else if (SW_NK > 1) {
         sw_np += if (sw_n >= 2) 1 else 2;
         sw_stage = 0;
         sz_up = 1;
@@ -989,6 +987,10 @@ fn sw_neighbour_ok(d: u16) bool {
 fn sw_piece_z(ci: u16) i16 {
     const z : i16 = @as(i16, sw_zb);
     if (sw_ghost == 0) return z + @as(i16, sw_first + ci);
+    if (cur_kind == KIND_P2P) {
+        if (sw_ghost == 1) return z - 1;
+        return z + @as(i16, cons.ZP);
+    }
     if (sw_n == 1) {
         const rel : i16 = sw_slot0_rel() + @as(i16, sw_first + ci);
         return z + (if (rel >= 0) rel + 1 else rel);
@@ -1010,9 +1012,23 @@ fn sw_slot_ptr(rel: i16) [*]u32 {
     return @ptrcast([*]u32, &g[i * cons.C_BUF_SIZE]);
 }
 
-// Start piece sw_ip, at stop (0, 0).
+// Start piece sw_ip, at stop (0, 0). A P2P ghost piece starts with its z hop.
 fn sw_piece_begin() void {
-    if (sw_ip < sw_nown) {
+    if (cur_kind == KIND_P2P) {
+        sw_boxes = 1;
+        if (sw_ip < sw_nown) {
+            sw_ghost = 0;
+            sw_first = sw_ip * P2P_CELLS;
+            sw_boxes = cons.ZP - sw_first;
+            if (sw_boxes > P2P_CELLS) sw_boxes = P2P_CELLS;
+            p_home = @ptrcast([*]u32, &bodies_col[sw_first * CELL_BLOCK]);
+        } else {
+            sw_ghost = 1 + sw_ip - sw_nown;
+            p_home = xp.xp_slot(DIR_S);
+            sw_stage = 0;
+        }
+        sw_plen = sw_boxes * CELL_BLOCK;
+    } else if (sw_ip < sw_nown) {
         const m = pass_data_ptr(cur_pass);
         sw_ghost = 0;
         sw_first = sw_ip << 2;
@@ -1031,7 +1047,7 @@ fn sw_piece_begin() void {
             p_home = @ptrcast([*]u32, &sw_ghost5);
         }
     }
-    sw_plen = sw_boxes * cons.C_BUF_SIZE;
+    if (cur_kind != KIND_P2P) sw_plen = sw_boxes * cons.C_BUF_SIZE;
     sw_dx = 0;
     sw_dy = 0;
     sw_tdx = 0;
@@ -1048,9 +1064,39 @@ fn sw_z_valid(ko: i16, up: bool, j: u16) bool {
     return j <= (if (even == up) @as(u16, 3) else @as(u16, 2));
 }
 
+// P2P: the z hop of a ghost piece (lo: the top cell comes up from chunk k-1, hi: the
+// bottom cell comes down from chunk k+1), then its walk. False if this PE has no part.
+fn sw_start_z_p2p() bool {
+    sw_stage = 1;
+    var do_tx : bool = pe_k + 1 < SW_NK;
+    var do_rx : bool = pe_k >= 1;
+    var d_tx : u16 = dir_out_up;
+    var d_rx : u16 = dir_in_up;
+    var src : [*]u32 = @ptrcast([*]u32, &bodies_col[(cons.ZP - 1) * CELL_BLOCK]);
+    if (sw_ghost == 2) {
+        do_tx = pe_k >= 1;
+        do_rx = pe_k + 1 < SW_NK;
+        d_tx = dir_out_dn;
+        d_rx = dir_in_dn;
+        src = @ptrcast([*]u32, &bodies_col[0]);
+    }
+    sw_pend = 0;
+    if (do_rx) sw_pend += 1;
+    if (do_tx) sw_pend += 1;
+    if (sw_pend == 0) return false;
+    if (do_rx) {
+        xp.xp_raw_recv(d_rx, xp.xp_slot(DIR_S), CELL_BLOCK);
+    }
+    if (do_tx) {
+        xp.xp_raw_send(d_tx, src, CELL_BLOCK);
+    }
+    return true;
+}
+
 // Start one z hop and advance: up hops, down hops, then the first piece. False if this
 // PE has no part in it.
 fn sw_start_z() bool {
+    if (cur_kind == KIND_P2P) return sw_start_z_p2p();
     const up : bool = sz_up == 1;
     const j : u16 = sz_j;
     if (sz_j < sz_jmax) {
@@ -1136,20 +1182,20 @@ fn sw_next_stop() void {
     if (sw_dy == 0) {
         sw_dy = -1;
     } else if (sw_dy < 0) {
-        if (sw_dy > -3) {
+        if (sw_dy > -sw_r) {
             sw_dy -= 1;
         } else {
             sw_dy = 1;
         }
-    } else if (sw_dy < 3) {
+    } else if (sw_dy < sw_r) {
         sw_dy += 1;
     } else {
         sw_dy = 0;
-        if (sw_dx >= 0 and sw_dx < 3) {
+        if (sw_dx >= 0 and sw_dx < sw_r) {
             sw_dx += 1;
-        } else if (sw_dx == 3) {
+        } else if (sw_dx == sw_r) {
             sw_dx = -1;
-        } else if (sw_dx > -3) {
+        } else if (sw_dx > -sw_r) {
             sw_dx -= 1;
         } else {
             sw_ip += 1;
@@ -1218,13 +1264,14 @@ fn sw_arrive() bool {
     if (sw_dy == 0) sw_rtx = sw_tdx;
     if (!sw_origin_ok(sw_tdx, sw_tdy)) return false;
     pass_stats[0] += 1;
+    sc_ci = 0;
+    if (cur_kind == KIND_P2P) return true;
     const sbx : u16 = @as(u16, @as(i16, sw_tbx) - sw_dx);
     const sby : u16 = @as(u16, @as(i16, sw_tby) - sw_dy);
     if (!m2l_planar(sw_tbx, sw_tby, sbx, sby)) return false;
     const ax : i16 = abs_i16(sw_dx);
     const ay : i16 = abs_i16(sw_dy);
     sc_mxy = if (ax > ay) ax else ay;
-    sc_ci = 0;
     sc_tn = 0;
     return true;
 }
@@ -1277,6 +1324,23 @@ fn sw_on_done() void {
 // it, D21), runs again. With none left the walk goes on.
 fn sw_consume() void {
     const held : [*]u32 = sw_held();
+    if (cur_kind == KIND_P2P) {
+        // one cell per run; local only at stop (0, 0) of an own piece
+        while (sc_ci < sw_boxes) {
+            const ci : u16 = sc_ci;
+            sc_ci += 1;
+            const sz : i16 = sw_piece_z(ci);
+            if (sz >= 0 and sz < sw_nb) {
+                p2p_from_cell(@as(u16, sz), @ptrcast([*]u32, &held[ci * CELL_BLOCK]),
+                              sw_ghost == 0 and sw_dx == 0 and sw_dy == 0);
+                @activate(cons.consume_id);
+                return;
+            }
+        }
+        sw_next_stop();
+        sw_run();
+        return;
+    }
     while (sc_ci < sw_boxes) {
         const sz : i16 = sw_piece_z(sc_ci);
         if (sz >= 0 and sz < sw_nb) {
@@ -1527,13 +1591,11 @@ fn l2l_z_local(parent_level: u16) void {
 }
 
 
-
 // ===========================================================================
 // P2P  (near field: direct sum over the cells at |dx|, |dy|, |dz| <= 1)
 // ===========================================================================
-// The local part (source cells on this PE, 0 hops) runs at the begin of pass
-// P2P; the other neighbour cells (plane-neighbour columns, and the adjacent
-// cells of the own column on the other chunks) arrive as messages.
+// The pass is a sweep (SWEEP above): p2p_from_cell runs once per cell of a piece at
+// each stop.
 //
 // One source against all the targets of a cell, read in place at stride 4: vector inverse square
 // root, first guess by 16-bit DSD ops on the high halves of the floats, three Newton steps
@@ -1651,15 +1713,6 @@ fn p2p_from_cell(sz: u16, src: [*]u32, local: bool) void {
     while (tz <= sz + 1 and tz < z0 + cons.ZP) {
         p2p_accumulate(tz - z0, src, local and tz == sz);
         tz += 1;
-    }
-}
-
-// Local part: every cell of this PE on its own and z-adjacent cells of this PE.
-fn p2p_column_local() void {
-    var n : u16 = 0;
-    while (n < cons.ZP) {
-        p2p_from_cell(z0 + n, @ptrcast([*]u32, &bodies_col[n * CELL_BLOCK]), true);
-        n += 1;
     }
 }
 

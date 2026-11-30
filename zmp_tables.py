@@ -23,21 +23,22 @@ defined box by box (all PEs of a column hold the same plane position):
   L2L p->p+1  the owner of a level-p parent sends it (z = parent bz) to the
               holder of each of its children.
   P2P         the holder of a leaf cell sends it to the holder of each of its
-              26 neighbours.
+              26 neighbours (the D17 content; on the device P2P is a sweep).
 Pairs with sender == receiver are local work, not messages. For each
 (sender, receiver) the sent z indices are split into maximal runs of
 consecutive boxes = ENTRIES (dest_fx, dest_fy, zbase, zcount), zbase global
 along the column (as in the message header); the device splits an entry into
-messages of at most K_CUBES boxes (P2P: p2p_cells). Entry lists are sorted by
+messages of at most K_CUBES boxes (P2P content: p2p_cells cells). Entry lists are sorted by
 (dest_fy, dest_fx, zbase) and rotated by (fx + 3 fy) mod n (as in GEN).
 
 The plane and z parts are separable: per column pair the z relation is one of
 a few 1D relations, tabulated per (sender chunk, receiver chunk). check() is
 an independent box-by-box (brute force) derivation for small meshes.
 
-M2L levels >= sweep_lmin are swept (pe.csl SWEEP M2L): no message and no table. The
-generator (sent, brute, check) keeps them; pass_entries, pass_counts, lane_counts,
-stats and device_tables see them as empty; sweep_expected gives their counters.
+M2L levels >= sweep_lmin and P2P are swept (pe.csl SWEEP): no message and no table.
+The generator (sent, brute, check) keeps them; pass_entries, pass_counts, lane_counts,
+stats and device_tables see them as empty (regress() reads them all, as GEN did);
+sweep_expected gives their counters.
 
     python3 zmp_tables.py [MB] [C] [P] [ZP] [--check] [--regress] [--lmin=L]
       (default 4 32 4 8; --check: brute force, small meshes; --regress: GEN;
@@ -77,8 +78,11 @@ def configure(c, p, zp, lbw=None, sweep_lmin=None):
     _CACHE.clear()
 
 
+_NO_SWEEP = False      # regress(): the generator's content of every pass, as GEN
+
+
 def swept(pi):
-    return S.is_sweep(pi, SWEEP_LMIN)
+    return not _NO_SWEEP and S.is_sweep(pi, SWEEP_LMIN)
 
 
 def height(level):
@@ -387,21 +391,25 @@ def stats(max_bodies_pe):
 
 
 # ---------------------------------------------------------------------------
-# Swept M2L: the program of a pass, common to all PEs, and its counters
+# Sweeps (swept M2L levels and P2P): the program of a pass, common to all PEs, and its
+# counters. pc: cells per P2P piece (fmm_passes.p2p_cells) for the P2P sweep, None for M2L.
 # ---------------------------------------------------------------------------
 STEP = ((1, 0), (-1, 0), (0, -1), (0, 1))     # E, W, N, S (fabric y grows south)
 
 
-def sweep_geometry(lv):
-    """(pieces, pitch x, pitch y) of the swept level lv."""
+def sweep_geometry(lv, pc=None):
+    """(pieces, pitch x, pitch y) of the swept level lv (P2P: own pieces + 2 ghosts)."""
+    if pc is not None:
+        return -(-ZP // pc) + (0 if MAP.nk == 1 else 2), MAP.bw, MAP.bh
     n = max(1, ZP >> (S.TREE_H - lv))
     s = S.stride(lv)
     ghosts = 0 if MAP.nk == 1 else 1 if n >= 2 else 2
     return ((n + 3) >> 2) + ghosts, s * MAP.bw, s * MAP.bh
 
 
-def sweep_walk(lv):
-    """The ops of one walk (pe.csl sw_next_stop order), the same for every piece:
+def sweep_walk(lv, r=3):
+    """The ops of one walk (pe.csl sw_next_stop order, window radius r: 3 M2L, 1 P2P), the
+    same for every piece:
     ("s", dx, dy) a stop; ("h", d, tx, ty) a hop in direction d with the moving
     buffer at displacement (tx, ty) before it."""
     _, px, py = sweep_geometry(lv)
@@ -415,13 +423,13 @@ def sweep_walk(lv):
     def stop_column(dx):
         ops.append(("s", dx, 0))
         for sg, d in ((-1, 2), (1, 3)):
-            for a in range(1, 4):
+            for a in range(1, r + 1):
                 edge(d, dx, sg * (a - 1))
                 ops.append(("s", dx, sg * a))
 
     stop_column(0)
     for sg, d in ((1, 0), (-1, 1)):
-        for a in range(1, 4):
+        for a in range(1, r + 1):
             edge(d, sg * (a - 1), 0)
             stop_column(sg * a)
     return ops
@@ -446,10 +454,14 @@ def sweep_hop_parts(fx, fy, op, lv):
     return do_tx, sweep_origin_ok(fx - tx - ex, fy - ty - ey, lv)
 
 
-def sweep_z_ops(lv):
-    """The z stage of swept level lv: ("z", up, j, one) hop j of a direction; one: n = 1."""
+def sweep_z_ops(lv, pc=None):
+    """The z stage of swept level lv: ("z", up, j, one) hop j of a direction; one: n = 1.
+    P2P: one hop up (before the ghost piece lo) and one down (before hi), each the M2L
+    n >= 2 hop."""
     if MAP.nk == 1:
         return []
+    if pc is not None:
+        return [("z", True, 1, False), ("z", False, 1, False)]
     one = (ZP >> (S.TREE_H - lv)) == 1
     return [("z", up, j, one) for up in (True, False) for j in (range(1, 4) if one else (1,))]
 
@@ -480,9 +492,15 @@ def sweep_z_parts(fx, fy, op):
     return do_tx, do_rx, out_dir[k], in_dir[k]
 
 
-def sweep_program(lv):
+def sweep_program(lv, pc=None):
     """Every op of a pass in order, for one PE's replay (tools/hang_report.py)."""
-    return sweep_z_ops(lv) + sweep_walk(lv) * sweep_geometry(lv)[0]
+    if pc is None:
+        return sweep_z_ops(lv) + sweep_walk(lv) * sweep_geometry(lv)[0]
+    walk = sweep_walk(lv, 1)
+    ops = walk * -(-ZP // pc)
+    for z in sweep_z_ops(lv, pc):
+        ops += [z] + walk
+    return ops
 
 
 def sweep_op_parts(fx, fy, op, lv):
@@ -496,14 +514,16 @@ def sweep_op_parts(fx, fy, op, lv):
     return sweep_hop_parts(fx, fy, op, lv)
 
 
-def sweep_expected(pi):
+def sweep_expected(pi, max_bodies_pe=None):
     """(H, W, 4) expected pass_stats[0..3] of swept pass pi: stops with data,
-    horizontal sends, vertical sends, receives. [4] is appliance_run.expected_work."""
-    _, lv = S.PASSES[pi]
+    horizontal sends, vertical sends, receives. [4] is appliance_run.expected_work.
+    max_bodies_pe: needed for the P2P sweep (cells per piece)."""
+    name, lv = S.PASSES[pi]
+    pc = S.p2p_cells(max_bodies_pe) if name == "P2P" else None
     fy, fx = np.mgrid[0:MAP.height, 0:MAP.width]
     exp = np.zeros((MAP.height, MAP.width, 4), dtype=np.int64)
-    pieces, px, py = sweep_geometry(lv)
-    for op in sweep_walk(lv):
+    pieces, px, py = sweep_geometry(lv, pc)
+    for op in sweep_walk(lv, 3 if pc is None else 1):
         if op[0] == "s":
             exp[:, :, 0] += sweep_origin_ok(fx - op[1] * px, fy - op[2] * py, lv)
         else:
@@ -511,7 +531,7 @@ def sweep_expected(pi):
             exp[:, :, 1 if op[1] < 2 else 2] += do_tx
             exp[:, :, 3] += do_rx
     exp *= pieces
-    for op in sweep_z_ops(lv):
+    for op in sweep_z_ops(lv, pc):
         do_tx, do_rx, d, _ = sweep_z_parts(fx, fy, op)
         exp[:, :, 1] += do_tx & (d < 2)
         exp[:, :, 2] += do_tx & (d >= 2)
@@ -608,13 +628,19 @@ def _gen_layout(max_bodies_pe):
 
 
 def regress():
-    """With NK = 1 the table content equals that of GEN (every recorded case)."""
+    """With NK = 1 the table content equals that of GEN (every recorded case), every
+    pass read from the generator (GEN had no sweep)."""
     import hashlib
-    for (mb, c, p), (cap0, h0) in GEN_TABLES.items():
-        configure(c, p, c)
-        hdr, ent, cap = _gen_layout(mb)
-        h = hashlib.sha256(hdr.tobytes() + ent.tobytes()).hexdigest()[:16]
-        assert (cap, h) == (cap0, h0), f"NK = 1 tables differ from GEN at {(mb, c, p)}"
+    global _NO_SWEEP
+    _NO_SWEEP = True
+    try:
+        for (mb, c, p), (cap0, h0) in GEN_TABLES.items():
+            configure(c, p, c)
+            hdr, ent, cap = _gen_layout(mb)
+            h = hashlib.sha256(hdr.tobytes() + ent.tobytes()).hexdigest()[:16]
+            assert (cap, h) == (cap0, h0), f"NK = 1 tables differ from GEN at {(mb, c, p)}"
+    finally:
+        _NO_SWEEP = False
 
 
 if __name__ == "__main__":
