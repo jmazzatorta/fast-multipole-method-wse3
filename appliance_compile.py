@@ -21,7 +21,6 @@ with 8 cells per PE = 64 x 64 PEs):
     python3 appliance_compile.py 32 4 --label C32_MB4
     python3 appliance_compile.py 16 8 --P 5 --label C16_MB8_P5
     python3 appliance_compile.py 32 4 --zp 8 --label C32_MB4_Z8
-    python3 appliance_compile.py 16 8 --sweep-lmin 4 --label C16_MB8_SW
 
 Output (in ./compiled/<LABEL>/):
     artifact_path.json, cs_<hash>.tar.gz, out/, compile.log, compile_meta.json
