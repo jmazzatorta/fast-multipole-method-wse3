@@ -8,8 +8,7 @@
 // ZP = C gives NK = 1: the C x C mesh, one PE per column. Each PE exports the
 // symbols the host memcpy's into it.
 //
-// Communication is the all-static transport (xport.csl, lane.csl): four
-// static neighbour lanes on colors 3..10, routes set at comptime by lane.csl
+// Communication is four static neighbour lanes (xport.csl, lane.csl) on colors 3..10, routes set at comptime by lane.csl
 // from the column / row parity passed below; no route to declare here. memcpy
 // uses colors 0 / 1 (streaming) and 20..23. The device barrier (barrier.csl) uses colors 11..15.
 
@@ -23,15 +22,13 @@ param tree_h : u16;                     // H = log2(C)
 param order_p : u16;                    // P
 param m2m_n_entries : u16;
 param l2l_n_entries : u16;
-// mp_ent_cap = size of the per-PE send table of the transport, set by
-// appliance_compile.py (zmp_tables.py) and read back from out.json.
-param mp_ent_cap : u16;
 // Z split (pe_map.py): ZP = 2**zp_log leaf cells per PE, block 2**blk_lbw x
 // 2**blk_lbh PEs per column, 2**(blk_lbw + blk_lbh) = C / ZP.
 param zp_log : u16;
 param blk_lbw : u16;
 param blk_lbh : u16;
-// M2L levels L >= sweep_lmin are swept (pe.csl SWEEP M2L); tree_h + 1 = none.
+// M2L levels L >= sweep_lmin are swept at their own pitch, the ones below compacted (pe.csl
+// SHIFT, D32); only max(2, tree_h - zp_log) is valid.
 param sweep_lmin : u16;
 const cell_size : f32 = prob_range / @as(f32, cells_per_side);
 
@@ -79,7 +76,6 @@ layout {
                 .order_p = order_p,
                 .m2m_n_entries = m2m_n_entries,
                 .l2l_n_entries = l2l_n_entries,
-                .mp_ent_cap = mp_ent_cap,
                 .sweep_lmin = sweep_lmin,
                 .parity = fx & 1,
                 .parity_y = fy & 1,
@@ -134,8 +130,4 @@ layout {
 
     // Per-PE cycle counter log (see CYCLE COUNTER in pe.csl).
     @export_name("ptr_tsc_log", [*]u32, true);
-
-    // Transport tables (host-built in zmp_tables.py).
-    @export_name("ptr_mp_hdr", [*]u16, true);
-    @export_name("ptr_mp_ent", [*]u16, true);
 }

@@ -7,8 +7,7 @@
 //       3D implementation or recomputed; none depend on the communication
 //       design.
 //
-//   [B] COMMUNICATION constants (header layout, message sizes, lane task
-//       ids). These depend on the transport design.
+//   [B] COMMUNICATION constants (pass kinds, piece size, lane task ids).
 
 
 // ===========================================================================
@@ -76,47 +75,24 @@ const N_BUCKETS : u16 = N_COEFFS + 1;                  // 16 at P=4
 
 
 // ===========================================================================
-// [B] COMMUNICATION CONSTANTS  (all-static transport: xport.csl + lane.csl)
+// [B] COMMUNICATION CONSTANTS  (lanes: xport.csl + lane.csl)
 // ===========================================================================
 //
-// See the MESSAGE HEADER and TRANSPORT sections of pe.csl.
+// See the LANES, SWEEP and SHIFT sections of pe.csl.
 
-// --- Message types (2 bits, informational: the receiver knows its pass) ---
+// --- Pass kinds ---------------------------------------------------------
 const MSG_M2M : u16 = 0;
 const MSG_M2L : u16 = 1;
 const MSG_L2L : u16 = 2;
 const MSG_P2P : u16 = 3;
 
-// --- Message granularity: K boxes per message ---------------------------
-// A message carries K boxes (consecutive z) of one source column. Levels with
-// more than K boxes along Z split into ceil(nz/K) messages:
-//   K=4, C=16: leaf (nz=16): 4 messages  level3 (nz=8): 2  level2 (nz=4): 1
-// MSG_SIZE = 4*C_BUF_SIZE+1 (121 at P=4). zcount fits in 3 bits.
+// --- Pieces: at most K boxes per transfer -------------------------------
+// A sweep or shift moves at most K boxes (consecutive z) of one chunk per transfer;
+// more boxes of a level on a PE go in pieces.
 const K_CUBES : u16 = 4;
+const MSG_PAYLOAD_MAX : u16 = K_CUBES * C_BUF_SIZE;    // 120 floats at P=4: a lane slot
 
-// --- Header layout (32 bits, our header: first word after the hw header) --
-//   bits 31..24 : src_x (8)        -> PE that originated the message
-//   bits 23..16 : src_y (8)
-//   bits 15..14 : msg_type (2)
-//   bits 13..11 : level - 2 (3)    -> data level in [2, 7] (C <= 128)
-//   bits 10..8  : zcount (3)       -> boxes in this message (1..7)
-//   bits  7..0  : z_base (8)       -> first box z index in this message
-const SHIFT_SRC_X   : u16 = 24;
-const SHIFT_SRC_Y   : u16 = 16;
-const SHIFT_MSG_TYPE: u16 = 14;
-const SHIFT_LEVEL   : u16 = 11;
-const SHIFT_ZCOUNT  : u16 = 8;
-const SHIFT_ZBASE   : u16 = 0;
-
-const MASK_8BIT : u32 = 0xFF;
-const MASK_3BIT : u32 = 0x7;
-const MASK_2BIT : u32 = 0x3;
-
-// --- Message sizes ------------------------------------------------------
-const MSG_PAYLOAD_MAX : u16 = K_CUBES * C_BUF_SIZE;    // 120 floats at P=4
-const MSG_SIZE : u16 = MSG_PAYLOAD_MAX + 1;            // our header + payload
-
-// --- Transport (all-static, xport.csl + lane.csl) -----------------------
+// --- Lanes (xport.csl + lane.csl) ----------------------------------------
 // xport.csl owns the colors (3..10), queues (in 2..5, out 2..5) and
 // microthreads (2..7) of the four lanes; memcpy keeps queues and microthreads
 // 0 / 1 and local tasks 16..21. The lane tasks are given here (local task ids
@@ -129,13 +105,12 @@ const lane_n_rx_id : local_task_id = @get_local_task_id(12);
 const lane_n_tx_id : local_task_id = @get_local_task_id(13);
 const lane_s_rx_id : local_task_id = @get_local_task_id(14);
 const lane_s_tx_id : local_task_id = @get_local_task_id(15);
-// M2L consume in pieces (pe.csl consume_task, D20).
+// Consume work of a sweep stop in pieces (pe.csl consume_task).
 const consume_id : local_task_id = @get_local_task_id(22);
 
 
 comptime {
     @comptime_assert((@as(u16, 1) << TREE_H) == cells_per_side);
-    // C <= 128: one mp_ent word packs zbase | zcount << 8 with zcount up to C
-    @comptime_assert(TREE_H >= 3 and TREE_H <= 7);
+    @comptime_assert(TREE_H >= 3 and TREE_H <= 7);   // C in 8..128, as fmm_passes.configure
     @comptime_assert(LZP <= TREE_H);
 }

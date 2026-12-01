@@ -2,7 +2,7 @@
 """The FMM passes and the plane geometry (host side, transport-independent).
 
 Mirror of the PASSES section of pe.csl: the list of passes and the level of
-the data each one sends. Who sends what to whom: zmp_tables.py.
+the data each one sends. Expected counts per pass: zmp_tables.py.
 
 Parametric in the mesh side C = 2**H and the expansion order P: call
 configure(C, P) first (default: C = 16, P = 4). The module globals below (W,
@@ -58,6 +58,11 @@ def is_sweep(pi, lmin):
     return name == "P2P" or (name.startswith("M2L") and lv >= lmin)
 
 
+def is_shift(pi):
+    """Is pass pi a shift pass (pe.csl SHIFT, D32)? M2M and L2L."""
+    return PASSES[pi][0][:3] in ("M2M", "L2L")
+
+
 def _build_passes(h):
     out = [(f"M2M{c}{c - 1}", c - 1) for c in range(h, 2, -1)]
     out += [(f"M2L{lv}", lv) for lv in range(h, 1, -1)]
@@ -68,7 +73,7 @@ def _build_passes(h):
 
 def configure(c, p=4):
     """Set the mesh side C (power of two, 8..128) and the expansion order P.
-    C <= 128: mp_ent packs zbase | zcount << 8 with zcount up to C."""
+    C in 8..128: the meshes the device code is built and checked for."""
     global W, TREE_H, P, MSG_PAYLOAD_MAX, PASSES, NPASS
     h = c.bit_length() - 1
     assert c == 1 << h and 3 <= h <= 7, f"C = {c}: power of two in 8..128"

@@ -7,10 +7,9 @@ Flow:
   2. Read C (= cells_per_side), the expansion order P (order_p), ZP (2**zp_log
      leaf cells per PE) and max_bodies_pe from out/out.json and configure
      zmp_tables (and fmm_passes), fmm_tables and fmm_ref.
-  3. Build the operator tables (fmm_tables.py) and the all-static
-     transport tables (zmp_tables.py; brute-force checked on small meshes).
+  3. Build the operator tables (fmm_tables.py).
   4. Bin bodies per PE: cell (x, y, z) -> PE of pe_map.py (ZP cells per PE).
-  5. Push math tables (broadcast), bodies and transport tables (per-PE).
+  5. Push math tables (broadcast) and bodies (per-PE).
   6. Launch the FMM steps in sequence. Each PE writes the step id into
      fmm_done on TRUE completion; after each launch the host polls fmm_done
      until all PEs report the step (or a timeout): the global barrier.
@@ -18,7 +17,7 @@ Flow:
      NPASS = 3H - 4 with H = log2 C, pass list in fmm_passes.py (C = 16:
      M2M43 M2M32 M2L4 M2L3 M2L2 L2L23 L2L34 P2P).
      After the run the per-PE counters of every pass are checked against the
-     transport tables (messages received / sent, relays, port arrivals) and the expected work; the leaf
+     sweep and shift programs (stops or shift ends, sends, receives) and the expected work; the leaf
      local buffer l_leaf is checked against fmm_ref after the leaf M2L pass
      (M2L{H}) and after the last L2L pass (L2L{H-1}{H}), unless --no-leaf-check.
   7. Pull forces_col, reassemble, compare to the direct N-body sum.
@@ -67,7 +66,7 @@ class Tee:
 # rect = (W, H): the program rectangle in PEs. Host tensors are (H, W, n),
 # indexed [fy, fx] (ROW_MAJOR). Every transfer is split into bands of whole
 # PE rows of at most MEMCPY_MAX_BYTES each: one memcpy message must stay
-# below the gRPC limit of 2 GiB (an mp_ent push at 512x512 PEs is 2.4 GB).
+# below the gRPC limit of 2 GiB.
 MEMCPY_MAX_BYTES = 256 << 20
 
 def _row_bands(rect, n):
@@ -116,13 +115,6 @@ def h2d_per_pe_u32(runner, sym, tensor, rect, words_per_pe):
     t = tensor.reshape(rect[1], rect[0], words_per_pe)
     _h2d(runner, sym, lambda y0, h: t[y0:y0 + h], rect, words_per_pe,
          MemcpyDataType.MEMCPY_32BIT)
-
-def h2d_per_pe_u16(runner, sym, tensor_u16, rect, words_per_pe):
-    """u16 device buffer, per-PE data. Host words are u32 zero-extended,
-    pushed as MEMCPY_16BIT."""
-    t = tensor_u16.reshape(rect[1], rect[0], words_per_pe)
-    _h2d(runner, sym, lambda y0, h: t[y0:y0 + h], rect, words_per_pe,
-         MemcpyDataType.MEMCPY_16BIT)
 
 def d2h_per_pe_u32(runner, sym, rect, words_per_pe):
     return _d2h(runner, sym, rect, words_per_pe, np.uint32)
@@ -274,7 +266,7 @@ def expected_work(C, k, max_bodies_pe):
       M2L  translations = sum over the target boxes the PE owns of the size of
            their interaction list (parents adjacent minus adjacent, separable:
            Px Py Pz - Nx Ny Nz);
-      M2M  boxes added, L2L boxes copied = boxes addressed to the PE (tables);
+      M2M  boxes added, L2L boxes copied, at the end of each shift (zmp_tables.shift_expected);
       P2P  (target cell, source cell) pairs = sum over its cells of Nx Ny Nz
            (|d| <= 1 per axis, the cell itself included)."""
     import fmm_passes as T
@@ -282,7 +274,16 @@ def expected_work(C, k, max_bodies_pe):
     name, lv = T.PASSES[k]
     exp = np.zeros((Z.MAP.height, Z.MAP.width), dtype=np.int64)
     nb = 1 << lv
-    if name.startswith("M2L"):
+    if name.startswith("M2L") and Z.compacted(k):
+        # a compact level (D32): box (bx, by, bz) is on column (bx, by), chunk bz
+        pa, nn = _n_parent_adj(nb), _n_near(nb)
+        for bx in range(nb):
+            for by in range(nb):
+                for bz in range(nb):
+                    kx, ky = Z.MAP.k_to_kxy(bz)
+                    exp[(by << Z.MAP.lbh) | ky, (bx << Z.MAP.lbw) | kx] = \
+                        int(pa[bx] * pa[by] * pa[bz] - nn[bx] * nn[by] * nn[bz])
+    elif name.startswith("M2L"):
         pa, nn = _n_parent_adj(nb), _n_near(nb)
         for (fx, fy), (bx, by, zs) in _held(lv).items():
             exp[fy, fx] = sum(int(pa[bx] * pa[by] * pa[z] - nn[bx] * nn[by] * nn[z])
@@ -292,9 +293,7 @@ def expected_work(C, k, max_bodies_pe):
         for (fx, fy), (bx, by, zs) in _held(lv).items():
             exp[fy, fx] = sum(int(nn[bx] * nn[by] * nn[z]) for z in zs)
     else:
-        for _, lst in Z.pass_entries(k).items():
-            for (dx, dy, zb, zn) in lst:
-                exp[dy, dx] += zn
+        exp = Z.shift_expected(k)[:, :, 4]
     return exp
 
 
@@ -431,21 +430,12 @@ def physics_check_forces(forces_3d, bodies, C, max_bodies_pe, sample):
 
 
 def expected_transport(k, max_bodies_pe):
-    """(H, W, 4) expected pass_stats[0..3] of pass k (pe.csl TRANSPORT, all-
-    static transport): messages consumed (slot 0), relays = straight forwards + turns
-    (slot 1), own messages sent (slot 2), port arrivals incl. credits, E + W +
-    N + S (slot 3); from zmp_tables. A swept pass (M2L levels, P2P): pe.csl SWEEP counters."""
+    """(H, W, 4) expected pass_stats[0..3] of pass k: a sweep (M2L levels, compact ones
+    included, and P2P; pe.csl SWEEP) or a shift pass (M2M, L2L; pe.csl SHIFT)."""
     import zmp_tables as Z
-    if Z.swept(k):
-        return Z.sweep_expected(k, max_bodies_pe), ["stops", "sends-h", "sends-v", "recv"]
-    n_rx, n_tx = Z.pass_counts(k, max_bodies_pe)
-    lc = Z.lane_counts(k, max_bodies_pe)
-    exp = np.zeros((Z.MAP.height, Z.MAP.width, 4), dtype=np.int64)
-    for slot, counts in ((0, n_rx), (2, n_tx), (1, lc["fwd"]), (1, lc["turn"]),
-                         (3, lc["p_e"]), (3, lc["p_w"]), (3, lc["p_n"]), (3, lc["p_s"])):
-        for (x, y), v in counts.items():
-            exp[y, x, slot] += v
-    return exp, ["rx", "relays", "tx", "port-arr"]
+    if Z.shifted(k):
+        return Z.shift_expected(k)[:, :, :4], ["ends", "sends-h", "sends-v", "recv"]
+    return Z.sweep_expected(k, max_bodies_pe), ["stops", "sends-h", "sends-v", "recv"]
 
 
 def verify_passes(pass_stats, leaf_checkpoints, bodies, C, max_bodies_pe, sample):
@@ -470,12 +460,8 @@ def verify_passes(pass_stats, leaf_checkpoints, bodies, C, max_bodies_pe, sample
         nwork = int((st[:, :, 4] != wexp).sum())
         ok = not bad and ndone == npe and stray == 0 and perr == 0 and nwork == 0
         allok &= ok
-        if names[0] == "stops":
-            counts = "  ".join(f"{names[i]} {int(st[:, :, i].sum())}/{int(exp[:, :, i].sum())}"
-                               for i in range(4))
-        else:
-            counts = (f"arrivals {int(st[:, :, 0].sum()):6d}/{int(exp[:, :, 0].sum()):6d}  relays "
-                      f"{int(st[:, :, 1].sum()):6d}/{int(exp[:, :, 1].sum()):6d}")
+        counts = "  ".join(f"{names[i]} {int(st[:, :, i].sum())}/{int(exp[:, :, i].sum())}"
+                           for i in range(4))
         print(f"  pass {k} {T.PASSES[k][0]:6s}: done {ndone}/{npe}  {counts}  work "
               f"{int(st[:, :, 4].sum()):6d}/{int(wexp.sum()):6d}  stray {stray}  "
               f"proto-err {perr}  {'OK' if ok else 'FAIL ' + ', '.join(bad) + (f' work:{nwork} PEs' if nwork else '')}")
@@ -663,7 +649,8 @@ def main():
     pmap = zmp_tables.MAP
     assert pmap.lbh == int(compile_data["params"]["blk_lbh"])
     max_bodies_pe = int(compile_data["params"]["max_bodies_pe"])
-    mp_ent_cap = int(compile_data["params"]["mp_ent_cap"])
+    assert "mp_ent_cap" not in compile_data["params"], \
+        "artifact built with the D17 transport: this host does not load its tables, recompile"
     rect = (pmap.width, pmap.height)          # program rectangle (W, H) in PEs
     total_pe = rect[0] * rect[1]
 
@@ -761,13 +748,7 @@ def main():
     print("[1/4] Binning bodies per PE...")
     bodies_flat, col_len, CELL_BLOCK = build_bodies_tensor(bodies, C, max_bodies_pe)
 
-    print(f"      P2P: {fmm_passes.p2p_cells(max_bodies_pe)} cells per message")
-    if total_pe <= 4096:          # box-by-box brute force: ~15 s at 4096 PE
-        zmp_tables.check()
-        print("      transport tables: brute-force check OK")
-    mp_hdr, mp_ent, cap = zmp_tables.device_tables(max_bodies_pe)
-    assert cap == mp_ent_cap, f"mp_ent cap {cap} != compiled {mp_ent_cap}: recompile"
-    print(f"      transport tables: mp_hdr {mp_hdr.shape[2]} u16, mp_ent cap {cap} entries per PE")
+    print(f"      P2P: {fmm_passes.p2p_cells(max_bodies_pe)} cells per piece")
 
     err = None
     forces_3d = None
@@ -791,8 +772,6 @@ def main():
                 "l2l_source_indices": runner.get_id("ptr_l2l_source_indices"),
                 "l2l_v_indices": runner.get_id("ptr_l2l_v_indices"),
                 "l2l_signs": runner.get_id("ptr_l2l_signs"),
-                "mp_hdr": runner.get_id("ptr_mp_hdr"),
-                "mp_ent": runner.get_id("ptr_mp_ent"),
                 "pass_stats": runner.get_id("ptr_pass_stats"),
                 "pass_stats_all": runner.get_id("ptr_pass_stats_all"),
                 "l_leaf": runner.get_id("ptr_l_leaf"),
@@ -810,9 +789,6 @@ def main():
 
             # bodies (per-PE)
             h2d_per_pe_u32(runner, sym["bodies_col"], bodies_flat, rect, col_len)
-            # transport tables (per-PE, host-built in zmp_tables.py)
-            h2d_per_pe_u16(runner, sym["mp_hdr"], mp_hdr, rect, mp_hdr.shape[2])
-            h2d_per_pe_u16(runner, sym["mp_ent"], mp_ent, rect, mp_ent.shape[2])
 
             sym["fmm_done"] = runner.get_id("ptr_fmm_done")
 

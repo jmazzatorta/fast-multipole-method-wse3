@@ -79,8 +79,9 @@ def main():
                         help="leaf cells per PE along z, a power of two dividing C "
                              "(default C: one PE per column)")
     parser.add_argument("--sweep-lmin", type=int, default=None,
-                        help="M2L levels L >= this are swept (pe.csl SWEEP M2L); "
-                             "default: none")
+                        help="lowest M2L level swept at its own pitch; the levels below are "
+                             "compacted (D32). Only max(2, H - log2 ZP) is valid (pe.csl "
+                             "comptime); default: that value")
     parser.add_argument("--label", required=True,
                         help="Config label (e.g. C16_MB8). Output -> ./compiled/<label>/.")
     parser.add_argument("--aliases", default="")
@@ -128,15 +129,14 @@ def main():
     # FMM-2.5D compile-time params: the runner reads them back from out.json
     # (cells_per_side, order_p, zp_log, ...). prob_range is a const in the CSL
     # (512.0).
-    # Operator table sizes for order P, and the size of the transport table:
-    # compile-time parameters, computed by the same host modules the runner uses.
+    # Operator table sizes for order P: compile-time parameters, computed by the same
+    # host modules the runner uses.
     import fmm_passes
     import fmm_tables
     import zmp_tables
     zmp_tables.configure(C, args.P, zp, args.block_lbw, args.sweep_lmin)
     fmm_tables.set_order(args.P)
     tsz = fmm_tables.table_sizes()
-    mp_ent_cap = zmp_tables.stats(args.max_bodies_pe)[1]
 
     cslc_opts = (
         f"--arch=wse3 "
@@ -148,7 +148,6 @@ def main():
         f"--params=order_p:{args.P} "
         f"--params=m2m_n_entries:{tsz['m2m']} "
         f"--params=l2l_n_entries:{tsz['l2l']} "
-        f"--params=mp_ent_cap:{mp_ent_cap} "
         f"--params=sweep_lmin:{zmp_tables.SWEEP_LMIN} "
         f"--params=zp_log:{pmap.lzp} "
         f"--params=blk_lbw:{pmap.lbw} "
@@ -186,8 +185,7 @@ def main():
           f"L2L {tsz['l2l']} entries (M2L: no table)")
     print(f"  passes        : {fmm_passes.NPASS}  "
           f"({' '.join(p[0] for p in fmm_passes.PASSES)})")
-    print(f"  mp_ent_cap    : {mp_ent_cap}")
-    print(f"  sweep_lmin    : {zmp_tables.SWEEP_LMIN}  (tree height + 1 = none)")
+    print(f"  sweep_lmin    : {zmp_tables.SWEEP_LMIN}  (levels below: compacted)")
     print(f"  cslc opts     : {cslc_opts}")
     print(f"  Out dir       : {out_dir}")
     print()
@@ -255,7 +253,6 @@ def main():
             "zp": zp,
             "block_lbw": pmap.lbw,
             "offsets": args.offsets,
-            "mp_ent_cap": mp_ent_cap,
             "sweep_lmin": zmp_tables.SWEEP_LMIN,
             "total_pe": total_pe,
         },
