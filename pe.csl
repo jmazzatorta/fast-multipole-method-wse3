@@ -453,17 +453,27 @@ task lane_n_tx_task() void { on_tx(2); }
 task lane_s_tx_task() void { on_tx(3); }
 
 // ===========================================================================
-// SWEEP  (M2L: D22, P2P: D30)
+// SWEEP  (M2L: D22, merged walk D31; P2P: D30)
 // ===========================================================================
 //
 // An M2L pass of level L >= sweep_lmin (the P2P variant at the end of this note), on the lanes with no header, credit or
 // table. Every PE runs the same sequence: with z split, the z stage; then for each
 // piece (at most K_CUBES boxes of its level) the plane walk, a spanning tree of the
-// 7 x 7 window of plane offsets (49 stops, 48 edges). At stop (dx, dy) a PE holds the
-// piece of the column at plane offset (-dx, -dy) and applies it to its own boxes,
-// through m2l_pair, one list pair per run of consume_task. Stop (0, 0) replaces the
-// local work and the messages inside the column. A shift keeps the position in a
-// block, so a piece always comes from the same chunk of another column.
+// 7 x 7 window of plane offsets. At stop (dx, dy) a PE holds the piece of the column at
+// plane offset (-dx, -dy) and applies it to its own boxes, through m2l_pair, one list
+// pair per run of consume_task. Stop (0, 0) replaces the local work and the messages
+// inside the column. A shift keeps the position in a block, so a piece always comes
+// from the same chunk of another column.
+//
+// Merged walk (D31): a target box needs the stop at +3 only if its coordinate is odd
+// (source at -3 boxes), -3 only if even (x and y alike), so the two are one stop: the -3 branch ends on a
+// silent position (no stop), the +3 branch on the merged stop, where each PE takes the
+// piece from the side its parity selects (sw_selx, sw_sely). Order, row: 0, +1, +2, -1,
+// -2, -3 silent, +3 merged; every non-silent row position walks its column: 0, -1, -2,
+// +1, +2, -3 silent, +3 merged. 36 stops, 42 edges, every stop used by every target.
+// The merged column starts from Re or Rw by sw_selx: x is constant along a column, so
+// both ends of each hop select the same buffer and displacement. P2P (sw_rp = 1, no
+// pair) walks 0, -1, +1 and 0, +1, -1.
 //
 // z stage (NK > 1): each chunk collects what its targets need from the other chunks
 // of its column, and those boxes then walk with it. Moves along the block's snake.
@@ -495,10 +505,12 @@ task lane_s_tx_task() void { on_tx(3); }
 // fabric, and the lowest unfinished hop can always progress: its other end cannot be
 // past it.
 //
-// Buffers: the lane slots, each large enough for a piece: R (row walker) = slot E, V
-// (column walker) = slot W, T (free) = slot N, ghosts = slot S and sw_ghost5. No copy:
-// the first hop of a branch sends from its parent (home or R) and receives into the walker, a later
-// hop sends the walker, receives into T, and the two swap. Home is only read.
+// Buffers, each large enough for a piece: Re (east row walker) = slot E, Vs (south
+// column walker) = slot W, T (free) = slot N, ghosts = slot S and sw_ghost5, and two of
+// their own, sw_rw (west) and sw_vn (north): Rw keeps the piece at -2 while the east
+// branch runs, Vn while the south branch runs. No copy: the first hop of a branch sends
+// from its parent (home, Re or Rw) and receives into the walker, a later hop sends the
+// walker, receives into T, and the two swap. Home is only read.
 //
 // Between two passes: a pass completes on a PE only with all its transfers through,
 // so at each host launch all lanes are idle. A pass leaves garbage in the slots.
@@ -508,7 +520,7 @@ task lane_s_tx_task() void { on_tx(3); }
 // done [7] protocol errors.
 //
 // P2P (D30): the P2P pass is a sweep too, at the leaf level (every column holds cells),
-// over the 3 x 3 window (sw_r = 1: 9 stops, 8 edges). A piece is P2P_CELLS cell blocks
+// over the 3 x 3 window (sw_rp = 1: 9 stops, 8 edges). A piece is P2P_CELLS cell blocks
 // of the chunk (sw_boxes counts cells), walked from bodies_col. With NK > 1 two ghost
 // pieces of one cell follow, each after its own z hop into slot S: lo = the top cell of
 // chunk k-1 (up hop), hi = the bottom cell of chunk k+1 (down hop); one slot at any MB.
@@ -517,7 +529,7 @@ task lane_s_tx_task() void { on_tx(3); }
 // before (p2p_accumulate).
 //
 // Host counts: zmp_tables.sweep_expected. Offline mirrors of this section, with the
-// same names, live outside the repository (tools/sweep_device_mirror.py, M2L;
+// same names, live outside the repository (tools/model/sweep_device_mirror.py, M2L;
 // tools/model/p2p_sweep_mirror.py, P2P).
 
 const DIR_E : u16 = 0;
@@ -539,7 +551,9 @@ var sw_cnb : u16 = 0;           // compact level (D32): boxes per side, else 0
 var sw_tgt : bool = true;       // this PE holds a target box (false off the compact grid)
 var sw_px : u16 = 0;            // PEs per stop, x and y
 var sw_py : u16 = 0;
-var sw_r : i16 = 0;             // window radius: 3 (M2L), 1 (P2P)
+var sw_rp : i16 = 0;            // plain window radius: 2 (M2L, then the merged pair), 1 (P2P)
+var sw_selx : i16 = 0;          // displacement taken at a merged stop: 3 odd box, -3 even
+var sw_sely : i16 = 0;
 var sw_nown : u16 = 0;          // own pieces
 var sw_np : u16 = 0;            // all pieces
 var sw_stage : u16 = 0;         // 0 z stage, 1 walk
@@ -561,13 +575,18 @@ var sw_dx : i16 = 0;            // current or next stop
 var sw_dy : i16 = 0;
 var sw_tdx : i16 = 0;           // displacement of the moving buffer, in PEs
 var sw_tdy : i16 = 0;
-var sw_rtx : i16 = 0;           // displacement of R
+var sw_ex : i16 = 0;            // displacement of the piece at the current stop (merged: sel)
+var sw_ey : i16 = 0;
 var sw_edge : u16 = 0;          // direction of the current edge
 var sw_hops : u16 = 0;          // its hops left
 var sw_hop1 : u16 = 0;          // 1: the next hop leaves from the parent
 var sw_pend : u16 = 0;          // completions awaited for the hop in flight
-var p_r : [*]u32 = &bodies_col;
-var p_v : [*]u32 = &bodies_col;
+var sw_rw = @zeros([cons.MSG_PAYLOAD_MAX]u32);
+var sw_vn = @zeros([cons.MSG_PAYLOAD_MAX]u32);
+var p_r : [*]u32 = &bodies_col;     // Re
+var p_rw : [*]u32 = &bodies_col;
+var p_v : [*]u32 = &bodies_col;     // Vs
+var p_vn : [*]u32 = &bodies_col;
 var p_t : [*]u32 = &bodies_col;
 var p_home : [*]u32 = &bodies_col;
 var p_parent : [*]u32 = &bodies_col;
@@ -604,15 +623,19 @@ fn sw_prepare(level: u16) void {
     sw_px = sw_s << blk_lbw;
     sw_py = sw_s << blk_lbh;
     sw_nown = (sw_n + 3) >> 2;
-    sw_r = 3;
+    sw_rp = 2;
     if (cur_kind == KIND_P2P) {
         sw_nown = P2P_NOWN;
-        sw_r = 1;
+        sw_rp = 1;
     }
+    sw_selx = if ((sw_tbx & 1) == 1) 3 else -3;
+    sw_sely = if ((sw_tby & 1) == 1) 3 else -3;
     sw_np = sw_nown;
     p_r = xp.xp_slot(DIR_E);
     p_v = xp.xp_slot(DIR_W);
     p_t = xp.xp_slot(DIR_N);
+    p_rw = &sw_rw;
+    p_vn = &sw_vn;
     sw_ip = 0;
     sw_pend = 0;
     if (cur_kind == KIND_P2P) {
@@ -725,7 +748,6 @@ fn sw_piece_begin() void {
     sw_dy = 0;
     sw_tdx = 0;
     sw_tdy = 0;
-    sw_rtx = 0;
     sw_hops = 0;
 }
 
@@ -820,22 +842,33 @@ fn sw_start_z() bool {
     return true;
 }
 
-// Set up the edge into stop (sw_dx, sw_dy) (already advanced by sw_next_stop).
+// Position code to displacement: +-3 exist only in the M2L walk, where -3 is silent and
+// +3 the merged stop with the PE's selection.
+fn sw_eff(code: i16, sel: i16) i16 {
+    if (code == 3 or code == -3) return sel;
+    return code;
+}
+
+// The row walker holding the piece at row position dx (the merged one by sw_selx).
+fn sw_row_buf(dx: i16) [*]u32 {
+    if (dx == 3) return if (sw_selx > 0) p_r else p_rw;
+    return if (dx > 0) p_r else p_rw;
+}
+
+// Set up the edge into position (sw_dx, sw_dy) (already advanced by sw_next_stop). The
+// moving buffer starts at the previous position of its branch, or at the parent.
 fn sw_edge_begin() void {
     if (sw_dy != 0) {
         sw_hops = sw_py;
         sw_edge = if (sw_dy < 0) DIR_N else DIR_S;
+        sw_tdx = sw_eff(sw_dx, sw_selx) * @as(i16, sw_px);
         if (sw_dy == 1 or sw_dy == -1) {
             sw_hop1 = 1;
-            if (sw_dx == 0) {
-                p_parent = p_home;
-            } else {
-                p_parent = p_r;
-            }
-            sw_tdx = sw_rtx;
+            p_parent = if (sw_dx == 0) p_home else sw_row_buf(sw_dx);
             sw_tdy = 0;
         } else {
             sw_hop1 = 0;
+            sw_tdy = (if (sw_dy > 0) sw_dy - 1 else sw_dy + 1) * @as(i16, sw_py);
         }
     } else {
         sw_hops = sw_px;
@@ -847,32 +880,55 @@ fn sw_edge_begin() void {
             sw_tdx = 0;
         } else {
             sw_hop1 = 0;
-            sw_tdx = sw_rtx;
+            sw_tdx = (if (sw_dx > 0) sw_dx - 1 else sw_dx + 1) * @as(i16, sw_px);
         }
     }
 }
 
-// Advance to the next stop of the walk, the next piece or the end (sw_ip = sw_np).
+// Advance to the next position of the walk, the next piece or the end (sw_ip = sw_np).
 fn sw_next_stop() void {
+    const pair : bool = sw_rp == 2;
+    if (sw_dy == 0 and sw_dx == -3) {
+        sw_dx = 3;                              // silent row end: on to the merged stop
+        sw_edge_begin();
+        return;
+    }
+    var col_done : bool = false;
     if (sw_dy == 0) {
         sw_dy = -1;
+    } else if (sw_dy == -3) {
+        sw_dy = 3;
+    } else if (sw_dy == 3) {
+        col_done = true;
+    } else if (sw_dy == -sw_rp) {
+        sw_dy = 1;
     } else if (sw_dy < 0) {
-        if (sw_dy > -sw_r) {
-            sw_dy -= 1;
-        } else {
-            sw_dy = 1;
-        }
-    } else if (sw_dy < sw_r) {
+        sw_dy -= 1;
+    } else if (sw_dy < sw_rp) {
         sw_dy += 1;
+    } else if (pair) {
+        sw_dy = -3;
     } else {
+        col_done = true;
+    }
+    if (col_done) {
         sw_dy = 0;
-        if (sw_dx >= 0 and sw_dx < sw_r) {
-            sw_dx += 1;
-        } else if (sw_dx == sw_r) {
+        if (sw_dx == 0) {
+            sw_dx = 1;
+        } else if (sw_dx == 3) {
+            sw_dx = 0;
+        } else if (sw_dx == sw_rp) {
             sw_dx = -1;
-        } else if (sw_dx > -sw_r) {
+        } else if (sw_dx > 0) {
+            sw_dx += 1;
+        } else if (sw_dx > -sw_rp) {
             sw_dx -= 1;
+        } else if (pair) {
+            sw_dx = -3;
         } else {
+            sw_dx = 0;
+        }
+        if (sw_dx == 0) {
             sw_ip += 1;
             if (sw_ip < sw_np) {
                 sw_piece_begin();
@@ -898,10 +954,15 @@ fn sw_start_hop() bool {
     }
     const do_tx : bool = sw_origin_ok(sw_tdx, sw_tdy) and sw_neighbour_ok(sw_edge);
     const do_rx : bool = sw_origin_ok(nx, ny);
-    const vertical : bool = sw_edge >= DIR_N;
-
+    // the walker of this edge's direction
     var hold : [*]u32 = p_r;
-    if (vertical) hold = p_v;
+    if (sw_edge == DIR_W) {
+        hold = p_rw;
+    } else if (sw_edge == DIR_S) {
+        hold = p_v;
+    } else if (sw_edge == DIR_N) {
+        hold = p_vn;
+    }
     var src : [*]u32 = hold;
     var dst : [*]u32 = p_t;
     if (sw_hop1 == 1) {
@@ -910,10 +971,14 @@ fn sw_start_hop() bool {
     } else {
         // Send the held buffer, receive into the free one: they swap roles.
         p_t = hold;
-        if (vertical) {
+        if (sw_edge == DIR_E) {
+            p_r = dst;
+        } else if (sw_edge == DIR_W) {
+            p_rw = dst;
+        } else if (sw_edge == DIR_S) {
             p_v = dst;
         } else {
-            p_r = dst;
+            p_vn = dst;
         }
     }
     sw_hop1 = 0;
@@ -934,19 +999,22 @@ fn sw_start_hop() bool {
     return true;
 }
 
-// Arrival at stop (sw_dx, sw_dy): true if this stop has pairs to look for.
+// Arrival at position (sw_dx, sw_dy): true if this stop has pairs to look for. A silent
+// position is no stop.
 fn sw_arrive() bool {
-    if (sw_dy == 0) sw_rtx = sw_tdx;
-    if (!sw_origin_ok(sw_tdx, sw_tdy)) return false;
+    if (sw_dy == -3 or (sw_dy == 0 and sw_dx == -3)) return false;
+    sw_ex = sw_eff(sw_dx, sw_selx);
+    sw_ey = sw_eff(sw_dy, sw_sely);
+    if (!sw_origin_ok(sw_ex * @as(i16, sw_px), sw_ey * @as(i16, sw_py))) return false;
     pass_stats[0] += 1;
     sc_ci = 0;
     if (cur_kind == KIND_P2P) return true;
     if (!sw_tgt) return false;                  // off the compact grid: no target
-    const sbx : u16 = @as(u16, @as(i16, sw_tbx) - sw_dx);
-    const sby : u16 = @as(u16, @as(i16, sw_tby) - sw_dy);
+    const sbx : u16 = @as(u16, @as(i16, sw_tbx) - sw_ex);
+    const sby : u16 = @as(u16, @as(i16, sw_tby) - sw_ey);
     if (!m2l_planar(sw_tbx, sw_tby, sbx, sby)) return false;
-    const ax : i16 = abs_i16(sw_dx);
-    const ay : i16 = abs_i16(sw_dy);
+    const ax : i16 = abs_i16(sw_ex);
+    const ay : i16 = abs_i16(sw_ey);
     sc_mxy = if (ax > ay) ax else ay;
     sc_tn = 0;
     return true;
@@ -954,8 +1022,8 @@ fn sw_arrive() bool {
 
 // The buffer holding the piece at the current stop.
 fn sw_held() [*]u32 {
-    if (sw_dy != 0) return p_v;
-    if (sw_dx != 0) return p_r;
+    if (sw_dy != 0) return if (sw_ey > 0) p_v else p_vn;
+    if (sw_dx != 0) return sw_row_buf(sw_dx);
     return p_home;
 }
 
@@ -1034,7 +1102,7 @@ fn sw_consume() void {
             while (sc_tn < sw_n) {
                 const tn : u16 = sc_tn;
                 sc_tn += 1;
-                if (m2l_pair(pass_dlevel, sw_dx, sw_dy, sc_mxy, @as(u16, sz), sw_zb, tn,
+                if (m2l_pair(pass_dlevel, sw_ex, sw_ey, sc_mxy, @as(u16, sz), sw_zb, tn,
                              @ptrcast([*]f32, &held[sc_ci * cons.C_BUF_SIZE]))) {
                     pass_stats[4] += 1;
                     @activate(cons.consume_id);

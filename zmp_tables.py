@@ -108,32 +108,53 @@ def sweep_geometry(lv, pc=None):
     return ((n + 3) >> 2) + ghosts, s * MAP.bw, s * MAP.bh
 
 
-def sweep_walk(lv, r=3):
-    """The ops of one walk (pe.csl sw_next_stop order, window radius r: 3 M2L, 1 P2P), the
-    same for every piece:
-    ("s", dx, dy) a stop; ("h", d, tx, ty) a hop in direction d with the moving
-    buffer at displacement (tx, ty) before it."""
+def sweep_walk(lv, rp=2):
+    """The ops of one walk (pe.csl sw_next_stop order), the same for every piece. rp: plain
+    window radius, 2 for M2L (then the merged +-3 pair, D31), 1 for P2P (no pair).
+    ("s", dx, dy) a stop; ("h", d, tx, ty, xs) a hop in direction d with the moving buffer
+    at displacement (tx, ty) before it. In the merged column, xs is True and the PE's
+    sel_x * pitch adds to tx; dx or dy None at a merged stop: sel (sweep_sel). The silent
+    -3 positions have hops and no stop."""
     _, px, py = sweep_geometry(lv)
+    pair = rp == 2
     ops = []
 
-    def edge(d, dx, dy):
+    def edge(d, x0, y0, xs=False):
         p = py if d >= 2 else px
         for h in range(p):
-            ops.append(("h", d, dx * px + STEP[d][0] * h, dy * py + STEP[d][1] * h))
+            ops.append(("h", d, x0 + STEP[d][0] * h, y0 + STEP[d][1] * h, xs))
 
-    def stop_column(dx):
+    def column(dx):
+        xs = dx is None
+        x0 = 0 if xs else dx * px
         ops.append(("s", dx, 0))
         for sg, d in ((-1, 2), (1, 3)):
-            for a in range(1, r + 1):
-                edge(d, dx, sg * (a - 1))
+            for a in range(1, rp + 1):
+                edge(d, x0, sg * (a - 1) * py, xs)
                 ops.append(("s", dx, sg * a))
+        if pair:
+            edge(2, x0, -rp * py, xs)
+            edge(3, x0, rp * py, xs)
+            ops.append(("s", dx, None))
 
-    stop_column(0)
+    column(0)
     for sg, d in ((1, 0), (-1, 1)):
-        for a in range(1, r + 1):
-            edge(d, sg * (a - 1), 0)
-            stop_column(sg * a)
+        for a in range(1, rp + 1):
+            edge(d, sg * (a - 1) * px, 0)
+            column(sg * a)
+    if pair:
+        edge(1, -rp * px, 0)
+        edge(0, rp * px, 0)
+        column(None)
     return ops
+
+
+def sweep_sel(fx, fy, lv):
+    """Per PE: the displacement in boxes taken at a merged stop, x and y (pe.csl sw_selx,
+    sw_sely): 3 for an odd box coordinate, -3 for an even one (a compact level: the column)."""
+    sh = 0 if height(lv) > ZP else S.TREE_H - lv
+    bx, by = (fx >> MAP.lbw) >> sh, (fy >> MAP.lbh) >> sh
+    return np.where(bx & 1, 3, -3), np.where(by & 1, 3, -3)
 
 
 def sweep_origin_ok(ox, oy, lv):
@@ -152,7 +173,9 @@ def sweep_origin_ok(ox, oy, lv):
 def sweep_hop_parts(fx, fy, op, lv):
     """Arrays fx, fy of PEs, a hop op at level lv: (does it send, does it receive),
     per PE."""
-    _, d, tx, ty = op
+    _, d, tx, ty, xs = op
+    if xs:
+        tx = tx + sweep_sel(fx, fy, lv)[0] * sweep_geometry(lv)[1]
     ex, ey = STEP[d]
     nx, ny = fx + ex, fy + ey
     do_tx = sweep_origin_ok(fx - tx, fy - ty, lv) & (nx >= 0) & (nx < MAP.width) \
@@ -216,9 +239,18 @@ def sweep_op_parts(fx, fy, op, lv):
     if op[0] == "z":
         return sweep_z_parts(fx, fy, op)[:2]
     if op[0] == "s":
-        _, px, py = sweep_geometry(lv)
-        return sweep_origin_ok(fx - op[1] * px, fy - op[2] * py, lv), np.zeros_like(fx, dtype=bool)
+        return sweep_stop_ok(fx, fy, op, lv), np.zeros_like(fx, dtype=bool)
     return sweep_hop_parts(fx, fy, op, lv)
+
+
+def sweep_stop_ok(fx, fy, op, lv):
+    """Arrays fx, fy of PEs, a stop op: the piece there has a holder origin (a stop with
+    data, pass_stats[0])."""
+    _, px, py = sweep_geometry(lv)
+    sx, sy = sweep_sel(fx, fy, lv)
+    dx = sx if op[1] is None else op[1]
+    dy = sy if op[2] is None else op[2]
+    return sweep_origin_ok(fx - dx * px, fy - dy * py, lv)
 
 
 def sweep_expected(pi, max_bodies_pe=None):
@@ -229,10 +261,10 @@ def sweep_expected(pi, max_bodies_pe=None):
     pc = S.p2p_cells(max_bodies_pe) if name == "P2P" else None
     fy, fx = np.mgrid[0:MAP.height, 0:MAP.width]
     exp = np.zeros((MAP.height, MAP.width, 4), dtype=np.int64)
-    pieces, px, py = sweep_geometry(lv, pc)
-    for op in sweep_walk(lv, 3 if pc is None else 1):
+    pieces = sweep_geometry(lv, pc)[0]
+    for op in sweep_walk(lv, 2 if pc is None else 1):
         if op[0] == "s":
-            exp[:, :, 0] += sweep_origin_ok(fx - op[1] * px, fy - op[2] * py, lv)
+            exp[:, :, 0] += sweep_stop_ok(fx, fy, op, lv)
         else:
             do_tx, do_rx = sweep_hop_parts(fx, fy, op, lv)
             exp[:, :, 1 if op[1] < 2 else 2] += do_tx
