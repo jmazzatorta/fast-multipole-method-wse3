@@ -30,6 +30,7 @@ param blk_lbh : u16;
 // M2L levels L >= sweep_lmin are swept at their own pitch, the ones below compacted (pe.csl
 // SHIFT, D32); only max(2, tree_h - zp_log) is valid.
 param sweep_lmin : u16;
+param PROFILE : u16 = 0;   // 1: profile counters (D28)
 const cell_size : f32 = prob_range / @as(f32, cells_per_side);
 
 // --- Memcpy streaming colors (host <-> device) ---
@@ -77,6 +78,7 @@ layout {
                 .m2m_n_entries = m2m_n_entries,
                 .l2l_n_entries = l2l_n_entries,
                 .sweep_lmin = sweep_lmin,
+                .PROFILE = PROFILE,
                 .parity = fx & 1,
                 .parity_y = fy & 1,
                 // Device barrier. Only columns 0 and 1 depend on the row.
@@ -130,4 +132,7 @@ layout {
 
     // Per-PE cycle counter log (see CYCLE COUNTER in pe.csl).
     @export_name("ptr_tsc_log", [*]u32, true);
+    if (PROFILE == 1) {
+        @export_name("ptr_prof", [*]u32, true);
+    }
 }

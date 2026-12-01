@@ -82,6 +82,8 @@ def main():
                         help="lowest M2L level swept at its own pitch; the levels below are "
                              "compacted (D32). Only max(2, H - log2 ZP) is valid (pe.csl "
                              "comptime); default: that value")
+    parser.add_argument("--profile", action="store_true",
+                        help="profiling build (D28): per-step core and kernel cycles")
     parser.add_argument("--label", required=True,
                         help="Config label (e.g. C16_MB8). Output -> ./compiled/<label>/.")
     parser.add_argument("--aliases", default="")
@@ -152,6 +154,7 @@ def main():
         f"--params=zp_log:{pmap.lzp} "
         f"--params=blk_lbw:{pmap.lbw} "
         f"--params=blk_lbh:{pmap.lbh} "
+        f"--params=PROFILE:{1 if args.profile else 0} "
         f"--params=MEMCPY_H2D_ID:0 "
         f"--params=MEMCPY_D2H_ID:1 "
         # Loop-unroll budget. 500 fully unrolls the big FMM loops (M2M/L2L 92)
@@ -255,6 +258,7 @@ def main():
             "offsets": args.offsets,
             "sweep_lmin": zmp_tables.SWEEP_LMIN,
             "total_pe": total_pe,
+            "profile": 1 if args.profile else 0,
         },
         "cslc_options": cslc_opts,
         "artifact_path": artifact_path,
