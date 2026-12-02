@@ -15,13 +15,7 @@ solver on the same machine ([nbody-n2-wse3](https://github.com/jmazzatorta/nbody
 
 ---
 
-## Versions
-
-| tag | code | what it is |
-|---|---|---|
-| `fmm-thesis-v1` | `1316509` | the code of the thesis; every FMM number in the thesis comes from it |
-| `fmm-thesis-v1-profile` | `c51ae90` | the same code with time counters (`--profile`), the thesis profile figures |
-| `fmm-v2` | `62cbf12` (`main`) | the code after the thesis: the transport rewritten as static lockstep transfers (below) |
+## Performance
 
 At 128³ cells with 16.8 M bodies (8 per cell, P = 4, 262 144 PEs) the device time of one force evaluation is
 240 Mcycles (320 ms at 0.75 GHz) with `fmm-thesis-v1` and **44.7 Mcycles (60 ms)** with `fmm-v2`, at the same
@@ -111,7 +105,7 @@ python3 appliance_compile.py 128 12 --P 5 --zp 8 --block-lbw 2 --label K128P5
 
 Options: `--P` expansion order (4 default, 5 fits up to 128³ MB12), `--zp` leaf cells per PE along z (a power of two
 dividing C; default C), `--block-lbw` log2 of the block width, `--offsets X,Y` fabric offsets (default 4,1),
-`--profile` (time counters, see the `fmm-thesis-v1-profile` tag). Output in `compiled/<label>/`.
+`--profile` (time counters; only in the profile builds, tags `fmm-thesis-v1-profile` and `fmm-v2-profile`). Output in `compiled/<label>/`.
 
 ### Run
 
