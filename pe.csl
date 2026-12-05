@@ -121,7 +121,7 @@ var center_y : f32 = 0.0;   // (pe_y + 0.5) * cell_size, fixed for column
 // ===========================================================================
 // Identical to 3D: these are the reused, geometry-independent tables. Signs are
 // 4 bits packed into a u32 (upper 16 bits zero, memcpy requires u32 device
-// buffers). Same per PE (not scaling with C). M2L has no table (kernels.translate_m2l).
+// buffers). Same per PE (not scaling with C). M2L has no table (kernels.m2l_apply).
 export var m2m_offsets       = @zeros([cons.N_BUCKETS]u16);
 export var m2m_child_indices = @zeros([cons.M2M_N_ENTRIES]u16);
 export var m2m_v_indices     = @zeros([cons.M2M_N_ENTRIES]u16);
@@ -201,7 +201,9 @@ export var fmm_done = @zeros([1]u32);
 //
 // The parent test in the plane is decided once per stop (m2l_planar); the
 // rest per (source box, target box) pair (m2l_pair), run by the sweep's
-// consume_task.
+// consume_task. At a stop the plane offset and the level are the same for every
+// pair, so W depends on dz only: the stop walks its pairs by dz (sw_consume), and
+// m2l_w computes W once per dz, or flips the W of -dz.
 
 // Planar parents of target box (tbx, tby) and source box (sbx, sby) adjacent.
 fn m2l_planar(tbx: u16, tby: u16, sbx: u16, sby: u16) bool {
@@ -236,14 +238,38 @@ fn m2l_pair(level: u16, dxp: i16, dyp: i16, mxy: i16, src_z: u16, tzb: u16, tn: 
     if (level == cons.TREE_H and @as(u16, bodies_col[tn * CELL_BLOCK]) == 0) return true;
 
     const l_target = l_level_ptr(level);
+    m2l_w(level, dxp, dyp, dz);
+    kernels.m2l_apply(src_exp, @ptrcast([*]f32, &l_target.*[tn * cons.C_BUF_SIZE]));
+    return true;
+}
+
+// The W held in kernels.m2l_wr/wi: valid for (level, dx, dy, dz) while m2l_w_ok. Reset by
+// pass_prepare (P2P uses the same arrays as scratch).
+var m2l_w_ok : u16 = 0;
+var m2l_w_level : u16 = 0;
+var m2l_w_dx : i16 = 0;
+var m2l_w_dy : i16 = 0;
+var m2l_w_dz : i16 = 0;
+
+// W for the pair vector (dxp, dyp, dz) at `level`: kept, flipped from -dz, or computed.
+fn m2l_w(level: u16, dxp: i16, dyp: i16, dz: i16) void {
+    if (m2l_w_ok == 1 and m2l_w_level == level and m2l_w_dx == dxp and m2l_w_dy == dyp) {
+        if (m2l_w_dz == dz) return;
+        if (m2l_w_dz == -dz) {
+            kernels.m2l_zflip();
+            m2l_w_dz = dz;
+            return;
+        }
+    }
     var dist_x : f32 = 0.0; var dist_y : f32 = 0.0; var dist_z : f32 = 0.0;
     geom.get_physical_distances(dxp, dyp, dz, cons.box_size_at_level(level),
                                 &dist_x, &dist_y, &dist_z);
-    kernels.translate_m2l(
-        -dist_x, dist_y, -dist_z,
-        src_exp,
-        @ptrcast([*]f32, &l_target.*[tn * cons.C_BUF_SIZE]));
-    return true;
+    kernels.m2l_prepare(-dist_x, dist_y, -dist_z);
+    m2l_w_ok = 1;
+    m2l_w_level = level;
+    m2l_w_dx = dxp;
+    m2l_w_dy = dyp;
+    m2l_w_dz = dz;
 }
 
 fn abs_i16(v: i16) i16 { return if (v < 0) -v else v; }
@@ -361,6 +387,7 @@ fn pass_prepare(pass: u16) void {
     cur_kind = pass_kind(pass);
     pass_dlevel = pass_data_level(pass);
     for (@range(u16, 8)) |k| { pass_stats[k] = 0; }
+    m2l_w_ok = 0;
     pass_active = 1;
     err0 = xp.xp_lane_tx_errors();
     if (pass_is_sweep(pass)) {
@@ -591,7 +618,7 @@ var p_t : [*]u32 = &bodies_col;
 var p_home : [*]u32 = &bodies_col;
 var p_parent : [*]u32 = &bodies_col;
 var sc_ci : u16 = 0;            // consume position at this stop: box of the piece,
-var sc_tn : u16 = 0;            // target on this PE
+var sc_di : u16 = 0;            // dz index (m2l_dz)
 var sc_mxy : i16 = 0;           // max(|dx|, |dy|)
 
 fn pass_is_sweep(pass: u16) bool {
@@ -1016,7 +1043,7 @@ fn sw_arrive() bool {
     const ax : i16 = abs_i16(sw_ex);
     const ay : i16 = abs_i16(sw_ey);
     sc_mxy = if (ax > ay) ax else ay;
-    sc_tn = 0;
+    sc_di = 0;
     return true;
 }
 
@@ -1096,25 +1123,36 @@ fn sw_consume() void {
         sw_run();
         return;
     }
-    while (sc_ci < sw_boxes) {
-        const sz : i16 = sw_piece_z(sc_ci);
-        if (sz >= 0 and sz < sw_nb) {
-            while (sc_tn < sw_n) {
-                const tn : u16 = sc_tn;
-                sc_tn += 1;
-                if (m2l_pair(pass_dlevel, sw_ex, sw_ey, sc_mxy, @as(u16, sz), sw_zb, tn,
-                             @ptrcast([*]f32, &held[sc_ci * cons.C_BUF_SIZE]))) {
+    // by dz, then source box: the target is tn = sz + dz - zb (|dz| <= 3 in the list)
+    while (sc_di < M2L_DZ_N) {
+        const dz : i16 = m2l_dz(sc_di);
+        while (sc_ci < sw_boxes) {
+            const ci : u16 = sc_ci;
+            sc_ci += 1;
+            const sz : i16 = sw_piece_z(ci);
+            if (sz >= 0 and sz < sw_nb) {
+                const tn : i16 = sz + dz - @as(i16, sw_zb);
+                if (tn >= 0 and tn < @as(i16, sw_n) and
+                    m2l_pair(pass_dlevel, sw_ex, sw_ey, sc_mxy, @as(u16, sz), sw_zb, @as(u16, tn),
+                             @ptrcast([*]f32, &held[ci * cons.C_BUF_SIZE]))) {
                     pass_stats[4] += 1;
                     @activate(cons.consume_id);
                     return;
                 }
             }
         }
-        sc_ci += 1;
-        sc_tn = 0;
+        sc_di += 1;
+        sc_ci = 0;
     }
     sw_next_stop();
     sw_run();
+}
+
+// dz of index i: 0, 1, -1, 2, -2, 3, -3 (a dz next to its opposite, for m2l_zflip).
+const M2L_DZ_N : u16 = 7;
+fn m2l_dz(i: u16) i16 {
+    const h : i16 = @as(i16, (i + 1) >> 1);
+    return if ((i & 1) == 1) h else -h;
 }
 
 // ===========================================================================
@@ -1684,7 +1722,7 @@ fn l2l_z_local(parent_level: u16) void {
 // root, first guess by 16-bit DSD ops on the high halves of the floats, three Newton steps
 // (testbench/kernels/kt2_*: force error 2.4e-7). The low halves of p2p_y stay 0.
 // Work arrays: the M2L scratch of kernels.csl, free here because every M2L is done before P2P. A
-// second run needs a new load, since translate_m2l relies on zeros in W.
+// second run needs a new load, since m2l_apply relies on zeros in W.
 const P2P_MAGIC_HI : u16 = 0x5F37;
 var p2p_a1 = @zeros([1]f32);
 var p2p_a1u = @zeros([1]u16);

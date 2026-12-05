@@ -21,7 +21,7 @@
 //   float = bitcast<f32>(0x3F800000 | (negative << 31))
 //
 // NOTE on the entry counts: they are DERIVED from the table generator, not
-// hand-coded. M2L has no table: translate_m2l.
+// hand-coded. M2L has no table: m2l_prepare / m2l_zflip / m2l_apply.
 
 param P: u16;
 param M2M_N_ENTRIES: u16;
@@ -117,7 +117,7 @@ fn compute_solid_harmonics(dx: f32, dy: f32, dz: f32, buf: *[C_BUF_SIZE]f32) voi
 // already brought the source expansion into local SRAM (via a plane exchange);
 // the accumulation here is identical to 3D.
 
-// --- Sparse translation (M2M / L2L; M2L: translate_m2l) ---
+// --- Sparse translation (M2M / L2L; M2L: m2l_apply) ---
 //
 // One expansion through a precomputed CSR operator table (offsets + source/v
 // indices + packed signs). Pointers are unsized [*]T: the loop is CSR-bounded by
@@ -187,8 +187,14 @@ const m2l_lr_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{M2L_L_LEN} -> m2
 const m2l_li_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{M2L_L_LEN} -> m2l_li[ix] });
 const m2l_wr_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{M2L_L_LEN} -> m2l_wr[ix] });
 const m2l_wi_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{M2L_L_LEN} -> m2l_wi[ix] });
+// z-flip: W(x, y, -z) = (-1)^(l+m) W(x, y, z). With R odd, (-1)^(l+m) = (-1)^(q+P) at the flat
+// index q = (m + P) R + l, so the flip negates every other slot (zero slots included).
+const M2L_FLIP0 : i16 = @as(i16, (P + 1) & 1);
+const M2L_N_FLIP : u16 = (M2L_W_LEN - ((P + 1) & 1) + 1) / 2;
+const m2l_fr_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{M2L_N_FLIP} -> m2l_wr[2 * ix + M2L_FLIP0] });
+const m2l_fi_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{M2L_N_FLIP} -> m2l_wi[2 * ix + M2L_FLIP0] });
 
-// Call once before the first translate_m2l.
+// Call once before the first m2l_apply.
 fn m2l_init() void {
     var a : u16 = 0;
     for (@range(u16, P + 1)) |m| {
@@ -262,10 +268,21 @@ fn m2l_negative_rows() void {
     }
 }
 
-// Accumulates (+=) into tgt. (dx, dy, dz) = (-x, y, -z) of v; src: the source expansion.
-fn translate_m2l(dx: f32, dy: f32, dz: f32, src: [*]f32, tgt: [*]f32) void {
+// W of one translation vector: (dx, dy, dz) = (-x, y, -z) of v. Kept until the next
+// m2l_prepare or m2l_zflip, so every pair with the same v takes it (pe.csl m2l_w).
+fn m2l_prepare(dx: f32, dy: f32, dz: f32) void {
     m2l_harmonics(dx, dy, dz);
     m2l_negative_rows();
+}
+
+// W of (x, y, z) -> W of (x, y, -z), exact: a sign change of every other slot.
+fn m2l_zflip() void {
+    @fnegs(m2l_fr_dsd, m2l_fr_dsd);
+    @fnegs(m2l_fi_dsd, m2l_fi_dsd);
+}
+
+// Accumulates (+=) into tgt the translation of src with the W of m2l_prepare / m2l_zflip.
+fn m2l_apply(src: [*]f32, tgt: [*]f32) void {
     @fmovs(m2l_lr_dsd, 0.0);
     @fmovs(m2l_li_dsd, 0.0);
     for (@range(u16, P + 1)) |n| {
