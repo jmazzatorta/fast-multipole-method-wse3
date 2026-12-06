@@ -25,7 +25,7 @@ END = "// ---- END GENERATED ----"
 P = 4
 # sha256 of the kernels.csl source that terms() mirrors (M2L constants, m2l_init, m2l_terms_loop); a change there
 # means terms() must be checked again before LOOP_SHA is updated.
-LOOP_SHA = "b60255c98539e81beacd086471ed7d143537bb90a2b3167d3dc0f3a26dd89584"
+LOOP_SHA = "86760faff71df74d8e24805d7ab2d1b6fe589c05cd80e5ddf2888ea626846bc9"
 
 
 def terms(p):
@@ -107,7 +107,7 @@ def block(p):
            f"const M2L_W5_LEN : u16 = if (P == {p}) {total} else 2;",
            "const M2L_W5_LEN_I : i16 = @as(i16, M2L_W5_LEN);",
            f"var m2l_w5_start = [{p + 1}]u16 {{ {', '.join(str(x) for x in starts)} }};",
-           "var m2l_w5 = @zeros([2 * M2L_W5_LEN]f32);       // [real copies | imaginary copies]",
+           "var m2l_w5 = @zeros([M2L_W5_STORE]f32);       // [real copies | imaginary copies], or the forces",
            "",
            f"fn m2l_terms_w{w}(src: [*]f32) void {{"]
     for off in sorted(set(offs)):

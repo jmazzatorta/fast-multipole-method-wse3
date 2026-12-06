@@ -27,6 +27,7 @@ param P: u16;
 param M2M_N_ENTRIES: u16;
 param L2L_N_ENTRIES: u16;
 param N_BUCKETS: u16;
+param FORCES_LEN: u16;      // floats of the caller's forces, which live in m2l_w5 (below)
 
 const N_COEFFS: u16 = (P + 1) * (P + 2) / 2;
 const C_BUF_SIZE: u16 = N_COEFFS * 2;
@@ -183,6 +184,9 @@ const M2L_W5 : u16 = P + 1;
 const M2L_W5_ROWS : u16 = 3 * P + 1;
 const M2L_L5_LEN : u16 = M2L_W5 * M2L_W5;
 const M2L_W_PAD : u16 = if (P == 4) P * M2L_R else 0;   // the copy of n = 0 reads P rows past the master
+// m2l_w5 also holds the caller's forces (D37): they are used only after the last M2L (P2P, L2P), the copies only
+// inside M2L, so one array of the larger size serves both; the caller zeroes the forces when P2P starts.
+const M2L_W5_STORE : u16 = if (2 * M2L_W5_LEN > FORCES_LEN) 2 * M2L_W5_LEN else FORCES_LEN;
 var m2l_wr = @zeros([M2L_W_LEN + M2L_W_PAD]f32);
 var m2l_wi = @zeros([M2L_W_LEN + M2L_W_PAD]f32);
 var m2l_lr = @zeros([M2L_L_LEN]f32);
@@ -327,7 +331,7 @@ fn m2l_zflip() void {
 const M2L_W5_LEN : u16 = if (P == 4) 230 else 2;
 const M2L_W5_LEN_I : i16 = @as(i16, M2L_W5_LEN);
 var m2l_w5_start = [5]u16 { 0, 26, 62, 108, 164 };
-var m2l_w5 = @zeros([2 * M2L_W5_LEN]f32);       // [real copies | imaginary copies]
+var m2l_w5 = @zeros([M2L_W5_STORE]f32);       // [real copies | imaginary copies], or the forces
 
 fn m2l_terms_w5(src: [*]f32) void {
     const dr0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{M2L_L5_LEN} -> m2l_w5[ix + 0] });

@@ -86,6 +86,7 @@ const kernels = @import_module("kernels.csl", .{
     .M2M_N_ENTRIES = cons.M2M_N_ENTRIES,
     .L2L_N_ENTRIES = cons.L2L_N_ENTRIES,
     .N_BUCKETS = cons.N_BUCKETS,
+    .FORCES_LEN = cons.ZP * max_bodies_pe * 4,
 });
 const time_mod = @import_module("<time>");
 const tc = @import_module("<tile_config>");
@@ -169,17 +170,17 @@ var l_coarse = @zeros([N_COARSE * cons.C_BUF_SIZE]f32);
 // ===========================================================================
 // SCRATCH  (fixed, recycled per translation; does NOT grow with C)
 // ===========================================================================
-// contrib_buf: solid harmonics of one body (used by P2M).
-// v_buf: translation-vector harmonics (used by M2M/L2L).
-var contrib_buf = @zeros([cons.C_BUF_SIZE]f32);
+// v_buf: translation-vector harmonics (used by M2M/L2L), and the solid harmonics of one body in P2M (which
+// ends before the z-local M2M of the same step).
 var v_buf = @zeros([cons.C_BUF_SIZE]f32);
 
 // ===========================================================================
 // RESULTS  (per body in the column: fx, fy, fz, pot)
 // ===========================================================================
 // One block of max_bodies_pe*4 per local cell, same per-cell stride idea as
-// bodies.
-export var forces_col = @zeros([cons.ZP * max_bodies_pe * 4]f32);
+// bodies. They live in kernels.m2l_w5 (D37), free after the last M2L: zeroed by
+// p2p_init, written by P2P and L2P, read by the host through ptr_forces_col.
+const FORCES_LEN : u16 = cons.ZP * max_bodies_pe * 4;
 export var fmm_done = @zeros([1]u32);
 
 
@@ -1524,13 +1525,13 @@ fn compute_p2m_cell(n: u16) void {
         const dz : f32 = bz - cz;
 
         // Solid harmonics of this body's offset, into scratch.
-        kernels.compute_solid_harmonics(dx, dy, dz, &contrib_buf);
+        kernels.compute_solid_harmonics(dx, dy, dz, &v_buf);
 
         // Accumulate q * contrib into this cell's multipole.
         // (fmacs: SIMD-4 add path; the scalar fmul is inside compute_solid_harmonics.)
         const m_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{cons.C_BUF_SIZE} -> m_leaf[i] });
         var m_dsd_cell = @set_dsd_base_addr(m_dsd, @ptrcast([*]f32, &m_leaf[m_base]));
-        const c_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{cons.C_BUF_SIZE} -> contrib_buf[i] });
+        const c_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{cons.C_BUF_SIZE} -> v_buf[i] });
         @fmacs(m_dsd_cell, m_dsd_cell, c_dsd, q);
     }
 }
@@ -1743,6 +1744,7 @@ fn p2p_stride4(p: [*]f32, n: u16) mem1d_dsd {
 
 // When pass P2P is prepared. The low halves of the guess stay 0.
 fn p2p_init() void {
+    @fmovs(p2p_work(@ptrcast([*]f32, &kernels.m2l_w5[0]), FORCES_LEN), 0.0);
     @fmovs(p2p_work(@ptrcast([*]f32, &kernels.m2l_wr[0]), max_bodies_pe), 0.0);
     @fmovs(p2p_work(@ptrcast([*]f32, &kernels.m2l_wr[2 * max_bodies_pe]), max_bodies_pe), 1.5);
     @mov16(@set_dsd_length(@set_dsd_base_addr(p2p_a1u_dsd, @ptrcast([*]u16, &kernels.m2l_li[0])), max_bodies_pe), P2P_MAGIC_HI);
@@ -1752,7 +1754,7 @@ fn p2p_init() void {
 // of ONE source cell block `src` (layout of bodies_col: count, then x, y, z, q per body).
 // own: the source cell is the target cell, so source si meets itself at target si: r^2 is
 // replaced there, dx = dy = dz = 0 gives no force and q * 1e-15 on the potential.
-// Accumulates into forces_col.
+// Accumulates into the forces (kernels.m2l_w5).
 fn p2p_accumulate(tn: u16, src: [*]u32, own: bool) void {
     const scount : u16 = @as(u16, src[0]);
     const tblk : u16 = tn * CELL_BLOCK;
@@ -1763,10 +1765,10 @@ fn p2p_accumulate(tn: u16, src: [*]u32, own: bool) void {
     const tx = p2p_stride4(@ptrcast([*]f32, &bodies_col[tblk + 1]), n);
     const ty = p2p_stride4(@ptrcast([*]f32, &bodies_col[tblk + 2]), n);
     const tz = p2p_stride4(@ptrcast([*]f32, &bodies_col[tblk + 3]), n);
-    const fx = p2p_stride4(@ptrcast([*]f32, &forces_col[fo]), n);
-    const fy = p2p_stride4(@ptrcast([*]f32, &forces_col[fo + 1]), n);
-    const fz = p2p_stride4(@ptrcast([*]f32, &forces_col[fo + 2]), n);
-    const fp = p2p_stride4(@ptrcast([*]f32, &forces_col[fo + 3]), n);
+    const fx = p2p_stride4(@ptrcast([*]f32, &kernels.m2l_w5[fo]), n);
+    const fy = p2p_stride4(@ptrcast([*]f32, &kernels.m2l_w5[fo + 1]), n);
+    const fz = p2p_stride4(@ptrcast([*]f32, &kernels.m2l_w5[fo + 2]), n);
+    const fp = p2p_stride4(@ptrcast([*]f32, &kernels.m2l_w5[fo + 3]), n);
     const dx = p2p_work(@ptrcast([*]f32, &kernels.m2l_wi[0]), n);
     const dy = p2p_work(@ptrcast([*]f32, &kernels.m2l_wi[max_bodies_pe]), n);
     const dz = p2p_work(@ptrcast([*]f32, &kernels.m2l_wi[2 * max_bodies_pe]), n);
@@ -1950,9 +1952,6 @@ fn p2m_step() void {
     tsc_mark(0, 0);
     tsc_mark(0, 1);
     init_position();
-    for (@range(u16, cons.ZP * max_bodies_pe * 4)) |i| {
-        forces_col[i] = 0.0;
-    }
     compute_p2m_column();
     clear_level_buffers();
     m2m_z_local(cons.TREE_H);
@@ -1978,7 +1977,7 @@ export fn run_pass() void {
 
 fn l2p_step() void {
     // Evaluate the leaf local expansion at each body; accumulate far-field force
-    // (forces_col already holds the near field of pass P2P).
+    // (the forces already hold the near field of pass P2P).
     tsc_mark(TSC_NSTEP - 1, 0);
     tsc_mark(TSC_NSTEP - 1, 1);
     var n : u16 = 0;
@@ -2000,10 +1999,10 @@ fn l2p_step() void {
             var pot : f32 = 0.0; var fx : f32 = 0.0; var fy : f32 = 0.0; var fz : f32 = 0.0;
             kernels.evaluate_l2p(ddx, ddy, ddz, lexp, &pot, &fx, &fy, &fz);
             const fo : u16 = fcell_base + b * 4;
-            forces_col[fo]     += fx;
-            forces_col[fo + 1] += fy;
-            forces_col[fo + 2] += fz;
-            forces_col[fo + 3] += pot;
+            kernels.m2l_w5[fo]     += fx;
+            kernels.m2l_w5[fo + 1] += fy;
+            kernels.m2l_w5[fo + 2] += fz;
+            kernels.m2l_w5[fo + 3] += pot;
         }
         n += 1;
     }
@@ -2035,7 +2034,7 @@ export fn run_all() void {
 // HOST POINTERS
 // ===========================================================================
 var ptr_bodies_col : [*]u32 = &bodies_col;
-var ptr_forces_col : [*]f32 = &forces_col;
+var ptr_forces_col : [*]f32 = &kernels.m2l_w5;
 var ptr_fmm_done : [*]u32 = &fmm_done;
 
 var ptr_m2m_offsets : [*]u16 = &m2m_offsets;
