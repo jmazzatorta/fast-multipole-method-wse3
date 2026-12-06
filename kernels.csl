@@ -165,25 +165,32 @@ fn translate(
 //
 // L_j^p = (-1)^n sum_{n,k} M_n^k W_{n+j}^{p+k},  W^{-m} = (-1)^m conj(W^m),
 // with W the irregular harmonics of (-x, y, -z), v = (x, y, z) = c_t - c_s, which absorbs
-// (-1)^j and the conjugate of the table form. On flat arrays of row width R = 2P + 1, W at
+// (-1)^j and the conjugate of the table form. On flat arrays of row width R (2P + 1; E2: 2P + 3), W at
 // (m + P) R + l and L at p R + j, for fixed (n, k) over q = p R + j:
 //   L[q] += (-1)^n M_n^k W[q + (k + P) R + n]
 // one contiguous @fmacs per real product. Slots j > P and j < p are written, never read; W
 // slots with l < |m| stay zero. Same result as the term-by-term sum up to f32 rounding
 // (testbench/kernels/kt2_*, worst element 4.7e-7 at P4).
-const M2L_R : u16 = 2 * P + 1;
+// E2 (D39, P = 4): the level-2 M2L also computes the degree-(P + 1) row of the local (m2l_apply_hi), which reads W up
+// to degree 2P + 1: the master holds rows m = -P .. 2P + 1 at row width 2P + 3 (odd, for the z-flip), filled to degree
+// 2P + 1 only when m2l_prepare is asked to (level 2). Other orders keep rows -P .. 2P at width 2P + 1.
+const E2 : bool = P == 4;
+const M2L_LMAX : u16 = if (E2) 2 * P + 1 else 2 * P;
+const M2L_R : u16 = if (E2) 2 * P + 3 else 2 * P + 1;
 const M2L_R_I : i16 = @as(i16, M2L_R);
-const M2L_W_LEN : u16 = (3 * P + 1) * M2L_R;
-const M2L_L_LEN : u16 = P * M2L_R + P + 1;
+const M2L_W_LEN : u16 = (M2L_LMAX + P + 1) * M2L_R;
+// The loop rectangle (P != 4) has the master's row width; at P = 4 the arrays keep 41 floats, as the P2P scratch.
+const M2L_L_LEN : u16 = P * (2 * P + 1) + P + 1;
 comptime { @comptime_assert(P >= 4); }
 // W5 (D35, P = 4): W copied once per n into m2l_w5 (generated block below): copy n holds columns n .. n + P and
 // rows r' = 0 .. P + 2n of the master (master row r' + P - n), row width M2L_W5 = P + 1, at an even start. A copy
 // is one 2D move of M2L_W5_ROWS rows (the most, n = P): the extra rows of a small n land in the copies written
-// after it, and its reads run up to 4 rows past the master, hence the padding.
+// after it, and its reads run up to 3 rows past the master (E2: 14 rows), hence the padding.
 const M2L_W5 : u16 = P + 1;
 const M2L_W5_ROWS : u16 = 3 * P + 1;
 const M2L_L5_LEN : u16 = M2L_W5 * M2L_W5;
-const M2L_W_PAD : u16 = if (P == 4) P * M2L_R else 0;   // the copy of n = 0 reads P rows past the master
+// the copy of n = 0 reads up to master row 4P, column P: past the master
+const M2L_W_PAD : u16 = if (P == 4) 4 * P * M2L_R + P + 1 - M2L_W_LEN else 0;
 // m2l_w5 also holds the caller's forces (D37): they are used only after the last M2L (P2P, L2P), the copies only
 // inside M2L, so one array of the larger size serves both; the caller zeroes the forces when P2P starts.
 const M2L_W5_STORE : u16 = if (2 * M2L_W5_LEN > FORCES_LEN) 2 * M2L_W5_LEN else FORCES_LEN;
@@ -223,15 +230,15 @@ fn m2l_init() void {
     }
 }
 
-// Rows m >= 0 of W. Same recurrence as fmm_ref.compute_irregular_harmonics_2p.
-fn m2l_harmonics(dx: f32, dy: f32, dz: f32) void {
+// Rows m >= 0 of W up to degree lmax (2P, or 2P + 1 for m2l_apply_hi). Same recurrence as
+// fmm_ref.compute_irregular_harmonics_2p.
+fn m2l_harmonics(dx: f32, dy: f32, dz: f32, lmax: i16) void {
     const r2 : f32 = dx * dx + dy * dy + dz * dz;
     const inv_r2 : f32 = 1.0 / r2;
     var mm_r : f32 = 1.0 / math.sqrt(r2);
     var mm_c : f32 = 0.0;
-    const P2 : i16 = 2 * @as(i16, P);
     var row : u16 = P * M2L_R;
-    for (@range(i16, P2 + 1)) |m| {
+    for (@range(i16, lmax + 1)) |m| {
         if (m > 0) {
             const k_diag : f32 = @as(f32, -(2 * m - 1)) * inv_r2;
             const temp_r : f32 = k_diag * (dx * mm_r - dy * mm_c);
@@ -247,7 +254,7 @@ fn m2l_harmonics(dx: f32, dy: f32, dz: f32) void {
         var prev2_c : f32 = 0.0;
         var prev1_r : f32 = mm_r;
         var prev1_c : f32 = mm_c;
-        for (@range(i16, m + 1, P2 + 1, 1)) |l| {
+        for (@range(i16, m + 1, lmax + 1, 1)) |l| {
             const a : f32 = @as(f32, 2 * l - 1) * dz;
             const b : f32 = @as(f32, (l - 1) * (l - 1) - m * m);
             const cur_r : f32 = (a * prev1_r - b * prev2_r) * inv_r2;
@@ -264,10 +271,10 @@ fn m2l_harmonics(dx: f32, dy: f32, dz: f32) void {
     }
 }
 
-// Rows m < 0 from rows m > 0.
-fn m2l_negative_rows() void {
+// Rows m < 0 from rows m > 0, up to degree lmax.
+fn m2l_negative_rows(lmax: u16) void {
     for (@range(u16, 1, P + 1, 1)) |m| {
-        const len : u16 = 2 * P + 1 - m;
+        const len : u16 = lmax + 1 - m;
         const from : u16 = (m + P) * M2L_R + m;
         const to : u16 = (P - m) * M2L_R + m;
         var fr = @set_dsd_base_addr(m2l_a1_dsd, @ptrcast([*]f32, &m2l_wr[from]));
@@ -290,10 +297,12 @@ fn m2l_negative_rows() void {
 
 // W of one translation vector: (dx, dy, dz) = (-x, y, -z) of v. Kept until the next
 // m2l_prepare or m2l_zflip, so every pair with the same v takes it (pe.csl m2l_w).
-// At P = 4 the master is then copied into the W5 copies, which m2l_apply and m2l_zflip use.
-fn m2l_prepare(dx: f32, dy: f32, dz: f32) void {
-    m2l_harmonics(dx, dy, dz);
-    m2l_negative_rows();
+// At P = 4 the master is then copied into the W5 copies, which m2l_apply and m2l_zflip use. hi (E2 only): W also to
+// degree 2P + 1, for m2l_apply_hi.
+fn m2l_prepare(dx: f32, dy: f32, dz: f32, hi: bool) void {
+    const lmax : u16 = if (E2 and hi) 2 * P + 1 else 2 * P;
+    m2l_harmonics(dx, dy, dz, @as(i16, lmax));
+    m2l_negative_rows(lmax);
     if (P == 4) {
         m2l_build_w5();
     }
@@ -314,12 +323,14 @@ fn m2l_build_w5() void {
     }
 }
 
-// W of (x, y, z) -> W of (x, y, -z), exact: a sign change of every other slot (of the W5 copies at P = 4).
-fn m2l_zflip() void {
+// W of (x, y, z) -> W of (x, y, -z), exact: a sign change of every other slot (of the W5 copies at P = 4; with hi,
+// also of the master, which m2l_apply_hi reads).
+fn m2l_zflip(hi: bool) void {
     if (P == 4) {
         @fnegs(m2l_f5r_dsd, m2l_f5r_dsd);
         @fnegs(m2l_f5i_dsd, m2l_f5i_dsd);
-    } else {
+    }
+    if (P != 4 or hi) {
         @fnegs(m2l_fr_dsd, m2l_fr_dsd);
         @fnegs(m2l_fi_dsd, m2l_fi_dsd);
     }
@@ -592,6 +603,85 @@ fn m2l_copy_out(tgt: [*]f32, comptime width: u16) void {
             @fadds(ti, ti, li);
         }
     }
+}
+
+
+// E2: the degree-(P + 1) row of the local, L_{P+1}^p, p = 0 .. P + 1, for the W of m2l_prepare(.., true) (and
+// m2l_zflip(true)): the rectangle loop of m2l_terms_loop on the slots q = p R + P + 1 only, a stride-R column of the
+// master, into m2l_hir / m2l_hii; then += into tgt, the 2 (P + 2) floats [Re L^0, Im L^0, Re L^1, ...] of the hi slot
+// (Im L^0 zero by structure, not written). The order-P part is m2l_apply's, unchanged.
+var m2l_hir = @zeros([P + 2]f32);
+var m2l_hii = @zeros([P + 2]f32);
+const m2l_hir_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{P + 2} -> m2l_hir[ix] });
+const m2l_hii_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{P + 2} -> m2l_hii[ix] });
+const m2l_hwr_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{P + 2} -> m2l_wr[ix * M2L_R_I] });
+const m2l_hwi_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{P + 2} -> m2l_wi[ix * M2L_R_I] });
+
+fn m2l_apply_hi(src: [*]f32, tgt: [*]f32) void {
+    @fmovs(m2l_hir_dsd, 0.0);
+    @fmovs(m2l_hii_dsd, 0.0);
+    for (@range(u16, P + 1)) |n| {
+        const s0 : f32 = if ((n & 1) == 1) -1.0 else 1.0;
+        const ni : i16 = @as(i16, n);
+        var off : i16 = @as(i16, (P - n) * M2L_R + n + P + 1);
+        var k : i16 = -ni;
+        while (k <= ni) {
+            const ak : u16 = @as(u16, if (k < 0) -k else k);
+            const a_i : u16 = m2l_row[ak] + 2 * (n - ak);
+            var s : f32 = s0;
+            if (k < 0 and (ak & 1) == 1) {
+                s = -s;
+            }
+            const a : f32 = s * src[a_i];
+            var b : f32 = s * src[a_i + 1];
+            if (k < 0) {
+                b = -b;
+            }
+            const wr = @increment_dsd_offset(m2l_hwr_dsd, off, f32);
+            const wi = @increment_dsd_offset(m2l_hwi_dsd, off, f32);
+            @fmacs(m2l_hir_dsd, m2l_hir_dsd, wr, a);
+            @fmacs(m2l_hii_dsd, m2l_hii_dsd, wi, a);
+            if (k != 0) {
+                @fmacs(m2l_hir_dsd, m2l_hir_dsd, wi, -b);
+                @fmacs(m2l_hii_dsd, m2l_hii_dsd, wr, b);
+            }
+            off += M2L_R_I;
+            k += 1;
+        }
+    }
+    tgt[0] += m2l_hir[0];
+    for (@range(u16, 1, P + 2, 1)) |p| {
+        tgt[2 * p] += m2l_hir[p];
+        tgt[2 * p + 1] += m2l_hii[p];
+    }
+}
+
+// E2: the regular harmonics of degree P + 1, R_{P+1}^m for m = 0 .. P + 1, into buf[C_BUF_SIZE + 2m] (re, im), from
+// the order-P harmonics compute_solid_harmonics left in buf[0 .. C_BUF_SIZE): its recurrences one degree further,
+// the same operations (an order-(P + 1) buffer would hold the same values).
+fn solid_harmonics_hi(dx: f32, dy: f32, dz: f32, buf: [*]f32) void {
+    const r2 : f32 = dx * dx + dy * dy + dz * dz;
+    const l : i16 = @as(i16, P) + 1;
+    const z_k : f32 = (2.0 * @as(f32, l) - 1.0) * dz;
+    for (@range(i16, P + 1)) |m| {
+        const k_lm : f32 = 1.0 / @as(f32, l * l - m * m);
+        const a : u16 = lm_index(l - 1, m);
+        var p2_r : f32 = 0.0;
+        var p2_c : f32 = 0.0;
+        if (m < l - 1) {
+            const b : u16 = lm_index(l - 2, m);
+            p2_r = buf[b];
+            p2_c = buf[b + 1];
+        }
+        const at : u16 = C_BUF_SIZE + 2 * @as(u16, m);
+        buf[at] = k_lm * (z_k * buf[a] - r2 * p2_r);
+        buf[at + 1] = k_lm * (z_k * buf[a + 1] - r2 * p2_c);
+    }
+    const k_diag : f32 = -1.0 / (2.0 * @as(f32, l));
+    const d : u16 = lm_index(l - 1, l - 1);
+    const at : u16 = C_BUF_SIZE + 2 * P + 2;
+    buf[at] = k_diag * (dx * buf[d] - dy * buf[d + 1]);
+    buf[at + 1] = k_diag * (dy * buf[d] + dx * buf[d + 1]);
 }
 
 

@@ -128,6 +128,9 @@ export var m2m_entries       = @zeros([cons.M2M_N_ENTRIES]u16);
 
 export var l2l_offsets        = @zeros([cons.N_BUCKETS]u16);
 export var l2l_entries        = @zeros([cons.L2L_N_ENTRIES]u16);
+// E2: the degree-(P + 1) row of a level-2 parent into its children (l2l_z_local; loaded at P = 4 only).
+export var l2l_hi_offsets     = @zeros([cons.N_BUCKETS]u16);
+export var l2l_hi_entries     = @zeros([cons.L2L_HI_N_ENTRIES]u16);
 
 
 // ===========================================================================
@@ -153,7 +156,10 @@ const P2P_NOWN : u16 = (cons.ZP + P2P_CELLS - 1) / P2P_CELLS;   // own pieces of
 // Node n (local index) at level l: m_level_ptr(l)[n * C_BUF_SIZE ..]
 // (C_BUF_SIZE floats); global box z = level_zbase(l) + n. Leaf level H: ZP
 // nodes in m_leaf / l_leaf. Levels 2..H-1: level_nodes(l) nodes each, packed
-// in m_coarse / l_coarse from coarse_offset(l) (cons.N_COARSE nodes in all).
+// in m_coarse / l_coarse from coarse_offset(l) (cons.N_COARSE nodes in all),
+// level H-1 first and level 2 last. E2 (P = 4): l_coarse ends with the hi rows
+// of the level-2 nodes (cons.HI_SIZE floats each, l2_hi_ptr), right after the
+// level-2 boxes, so a move of level-2 locals is one contiguous block (sf_words).
 // m_leaf is the P2M output.
 // Not exported (except l_leaf, for the host check): see layout.csl.
 const N_COARSE : u16 = cons.N_COARSE;
@@ -161,14 +167,15 @@ const N_COARSE : u16 = cons.N_COARSE;
 var m_leaf = @zeros([cons.ZP * cons.C_BUF_SIZE]f32);
 var m_coarse = @zeros([N_COARSE * cons.C_BUF_SIZE]f32);
 var l_leaf = @zeros([cons.ZP * cons.C_BUF_SIZE]f32);
-var l_coarse = @zeros([N_COARSE * cons.C_BUF_SIZE]f32);
+const L_COARSE_LEN : u16 = N_COARSE * cons.C_BUF_SIZE + cons.NODES2 * cons.HI_SIZE;
+var l_coarse = @zeros([L_COARSE_LEN]f32);
 
 // ===========================================================================
 // SCRATCH  (fixed, recycled per translation; does NOT grow with C)
 // ===========================================================================
 // v_buf: translation-vector harmonics (used by M2M/L2L), and the solid harmonics of one body in P2M (which
-// ends before the z-local M2M of the same step).
-var v_buf = @zeros([cons.C_BUF_SIZE]f32);
+// ends before the z-local M2M of the same step). E2: L2L 2 -> 3 adds the degree-(P + 1) harmonics after them.
+var v_buf = @zeros([cons.C_BUF_SIZE + cons.HI_SIZE]f32);
 
 // ===========================================================================
 // RESULTS  (per body in the column: fx, fy, fz, pot)
@@ -237,6 +244,7 @@ fn m2l_pair(level: u16, dxp: i16, dyp: i16, mxy: i16, src_z: u16, tzb: u16, tn: 
     const l_target = l_level_ptr(level);
     m2l_w(level, dxp, dyp, dz);
     kernels.m2l_apply(src_exp, @ptrcast([*]f32, &l_target.*[tn * cons.C_BUF_SIZE]));
+    if (cons.E2 and level == 2) kernels.m2l_apply_hi(src_exp, l2_hi_ptr(tn));
     return true;
 }
 
@@ -253,7 +261,7 @@ fn m2l_w(level: u16, dxp: i16, dyp: i16, dz: i16) void {
     if (m2l_w_ok == 1 and m2l_w_level == level and m2l_w_dx == dxp and m2l_w_dy == dyp) {
         if (m2l_w_dz == dz) return;
         if (m2l_w_dz == -dz) {
-            kernels.m2l_zflip();
+            kernels.m2l_zflip(level == 2);
             m2l_w_dz = dz;
             return;
         }
@@ -261,7 +269,7 @@ fn m2l_w(level: u16, dxp: i16, dyp: i16, dz: i16) void {
     var dist_x : f32 = 0.0; var dist_y : f32 = 0.0; var dist_z : f32 = 0.0;
     geom.get_physical_distances(dxp, dyp, dz, cons.box_size_at_level(level),
                                 &dist_x, &dist_y, &dist_z);
-    kernels.m2l_prepare(-dist_x, dist_y, -dist_z);
+    kernels.m2l_prepare(-dist_x, dist_y, -dist_z, level == 2);
     m2l_w_ok = 1;
     m2l_w_level = level;
     m2l_w_dx = dxp;
@@ -359,15 +367,11 @@ fn pass_data_ptr(pass: u16) [*]f32 {
     return @ptrcast([*]f32, &m.*[0]);
 }
 
-// Plain add (M2M) or copy (L2L) of zcount boxes into a level buffer, from its
-// first box (sf_end).
-fn store_boxes(dst: [*]f32, zcount: u16, payload: [*]f32, add: bool) void {
-    for (@range(u16, zcount)) |ci| {
-        const db : u16 = ci * cons.C_BUF_SIZE;
-        const sb : u16 = ci * cons.C_BUF_SIZE;
-        for (@range(u16, cons.C_BUF_SIZE)) |i| {
-            if (add) { dst[db + i] += payload[sb + i]; } else { dst[db + i] = payload[sb + i]; }
-        }
+// Plain add (M2M) or copy (L2L, scatter) of the n words of a piece into a level buffer,
+// from its first box (sf_end; sf_words).
+fn store_boxes(dst: [*]f32, n: u16, payload: [*]f32, add: bool) void {
+    for (@range(u16, n)) |i| {
+        if (add) { dst[i] += payload[i]; } else { dst[i] = payload[i]; }
     }
 }
 
@@ -1407,6 +1411,16 @@ fn sf_piece_boxes() u16 {
     return if (n > cons.K_CUBES) cons.K_CUBES else n;
 }
 
+// Words of the current piece: its boxes; a move of level-2 locals (L2L 2 -> 3, the scatter of a compact
+// M2L2) carries the level-2 block with its hi rows (E2: one piece, l2_hi_ptr follows the boxes).
+fn sf_words() u16 {
+    var n : u16 = sf_piece_boxes() * cons.C_BUF_SIZE;
+    if (cons.E2 and sf_lv == 2 and (sf_mode == SF_SCATTER or (sf_mode == SF_PAIR and cur_kind == KIND_L2L))) {
+        n += cons.NODES2 * cons.HI_SIZE;
+    }
+    return n;
+}
+
 // Start hop sf_h of the current shift; false if this PE has no part in it.
 fn sf_start_hop() bool {
     const do_tx : bool = sf_origin_ok(sf_h) and sf_neighbour_ok();
@@ -1426,7 +1440,7 @@ fn sf_start_hop() bool {
     if (do_rx) sw_pend += 1;
     if (do_tx) sw_pend += 1;
     if (sw_pend == 0) return false;
-    const n : u16 = sf_piece_boxes() * cons.C_BUF_SIZE;
+    const n : u16 = sf_words();
     var d_tx : u16 = sf_dir;
     var d_rx : u16 = sf_dir;
     if (sf_dir == SF_UP) {
@@ -1449,7 +1463,7 @@ fn sf_start_hop() bool {
 fn sf_end() void {
     if (sf_rx_last) {
         pass_stats[0] += 1;
-        store_boxes(sf_slot(), sf_piece_boxes(), @ptrcast([*]f32, p_r), cur_kind == KIND_M2M);
+        store_boxes(sf_slot(), sf_words(), @ptrcast([*]f32, p_r), cur_kind == KIND_M2M);
         if (sf_mode == SF_PAIR) pass_stats[4] += @as(u32, sf_piece_boxes());
     }
     sf_rx_last = false;
@@ -1521,7 +1535,7 @@ fn compute_p2m_cell(n: u16) void {
         const dz : f32 = bz - cz;
 
         // Solid harmonics of this body's offset, into scratch.
-        kernels.compute_solid_harmonics(dx, dy, dz, &v_buf);
+        kernels.compute_solid_harmonics(dx, dy, dz, @ptrcast(*[cons.C_BUF_SIZE]f32, &v_buf[0]));
 
         // Accumulate q * contrib into this cell's multipole.
         // (fmacs: SIMD-4 add path; the scalar fmul is inside compute_solid_harmonics.)
@@ -1590,12 +1604,17 @@ var coarse_off = @zeros([cons.TREE_H + 1]u16);
 
 fn init_coarse_offsets() void {
     var n : u16 = 0;
-    var j : u16 = 2;
-    while (j < cons.TREE_H) {
+    var j : u16 = cons.TREE_H - 1;
+    while (j >= 2) {
         coarse_off[j] = n * cons.C_BUF_SIZE;
         n += level_nodes(j);
-        j += 1;
+        j -= 1;
     }
+}
+
+// E2: the hi row of level-2 node n (after the level-2 boxes, the end of l_coarse's boxes).
+fn l2_hi_ptr(n: u16) [*]f32 {
+    return @ptrcast([*]f32, &l_coarse[N_COARSE * cons.C_BUF_SIZE + n * cons.HI_SIZE]);
 }
 
 fn coarse_offset(level: u16) u16 {
@@ -1659,7 +1678,7 @@ fn m2m_z_local(child_level: u16) void {
         // magnitude). This matches how the 3D L2L negated its vector.
         var t_vec = @zeros([3]f32);
         geom.get_translation_vector(@as(u32, cid), child_level, &t_vec);
-        kernels.compute_solid_harmonics(-t_vec[0], -t_vec[1], -t_vec[2], &v_buf);
+        kernels.compute_solid_harmonics(-t_vec[0], -t_vec[1], -t_vec[2], @ptrcast(*[cons.C_BUF_SIZE]f32, &v_buf[0]));
         var child = @ptrcast(*[cons.C_BUF_SIZE]f32, &child_m.*[cn * cons.C_BUF_SIZE]);
         var par = @ptrcast(*[cons.C_BUF_SIZE]f32, &parent_m.*[pn * cons.C_BUF_SIZE]);
         kernels.translate(
@@ -1698,11 +1717,18 @@ fn l2l_z_local(parent_level: u16) void {
         var t_vec = @zeros([3]f32);
         var par = @ptrcast(*[cons.C_BUF_SIZE]f32, &parent_l.*[pn * cons.C_BUF_SIZE]);
         geom.get_translation_vector(@as(u32, cid), child_level, &t_vec);
-        kernels.compute_solid_harmonics(-t_vec[0], -t_vec[1], -t_vec[2], &v_buf);
+        kernels.compute_solid_harmonics(-t_vec[0], -t_vec[1], -t_vec[2], @ptrcast(*[cons.C_BUF_SIZE]f32, &v_buf[0]));
         var child = @ptrcast(*[cons.C_BUF_SIZE]f32, &child_l.*[cn * cons.C_BUF_SIZE]);
         kernels.translate(
             @ptrcast([*]f32, &v_buf[0]), @ptrcast([*]f32, &par.*[0]), @ptrcast([*]f32, &child.*[0]),
             @ptrcast([*]u16, &l2l_offsets[0]), @ptrcast([*]u16, &l2l_entries[0]));
+        if (cons.E2 and parent_level == 2) {
+            // E2: the parent's degree-(P + 1) row, through the harmonics of degree P + 1
+            kernels.solid_harmonics_hi(-t_vec[0], -t_vec[1], -t_vec[2], @ptrcast([*]f32, &v_buf[0]));
+            kernels.translate(
+                @ptrcast([*]f32, &v_buf[0]), l2_hi_ptr(pn), @ptrcast([*]f32, &child.*[0]),
+                @ptrcast([*]u16, &l2l_hi_offsets[0]), @ptrcast([*]u16, &l2l_hi_entries[0]));
+        }
     }
 }
 
@@ -1934,7 +1960,7 @@ fn init_position() void {
 fn clear_level_buffers() void {
     for (@range(u16, N_COARSE * cons.C_BUF_SIZE)) |i| { m_coarse[i] = 0.0; }
     for (@range(u16, cons.ZP * cons.C_BUF_SIZE)) |i| { l_leaf[i] = 0.0; }
-    for (@range(u16, N_COARSE * cons.C_BUF_SIZE)) |i| { l_coarse[i] = 0.0; }
+    for (@range(u16, L_COARSE_LEN)) |i| { l_coarse[i] = 0.0; }
 }
 
 // P2M, then the local start of the upward pass: every PE translates its leaf
@@ -2037,6 +2063,8 @@ var ptr_m2m_entries : [*]u16 = &m2m_entries;
 
 var ptr_l2l_offsets : [*]u16 = &l2l_offsets;
 var ptr_l2l_entries : [*]u16 = &l2l_entries;
+var ptr_l2l_hi_offsets : [*]u16 = &l2l_hi_offsets;
+var ptr_l2l_hi_entries : [*]u16 = &l2l_hi_entries;
 
 var ptr_pass_stats : [*]u32 = &pass_stats;
 var ptr_pass_stats_all : [*]u32 = &pass_stats_all;
@@ -2089,6 +2117,8 @@ comptime {
 
     @export_symbol(ptr_l2l_offsets, "ptr_l2l_offsets");
     @export_symbol(ptr_l2l_entries, "ptr_l2l_entries");
+    @export_symbol(ptr_l2l_hi_offsets, "ptr_l2l_hi_offsets");
+    @export_symbol(ptr_l2l_hi_entries, "ptr_l2l_hi_entries");
 
     @export_symbol(ptr_pass_stats, "ptr_pass_stats");
     @export_symbol(ptr_pass_stats_all, "ptr_pass_stats_all");

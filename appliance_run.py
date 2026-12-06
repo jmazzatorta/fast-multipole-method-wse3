@@ -477,8 +477,8 @@ def verify_passes(pass_stats, leaf_checkpoints, bodies, C, max_bodies_pe, sample
                 # reference with the device math (corrected M2L and L2L).
                 mlev = fmm_ref.upward(fmm_ref.p2m(binned))
                 ref = fmm_ref.to_device_layout(
-                    fmm_ref.downward(mlev, m2l_ops="fixed",
-                                     l2l_ops="fixed")[fmm_ref.TREE_H])
+                    fmm_ref.downward(mlev, m2l_ops="fixed", l2l_ops="fixed",
+                                     e2=fmm_ref.P == 4)[fmm_ref.TREE_H])
                 allok &= compare_leaf(leaf, ref, binned[1], C, f"after {name}")
     except Exception as e:
         allok = False
@@ -736,6 +736,8 @@ def main():
     for nm in ("m2m", "l2l"):
         nc = int(compile_data["params"][f"{nm}_n_entries"])
         assert sizes[nm] == nc, f"{nm} table {sizes[nm]} entries != compiled {nc}: recompile"
+    # E2 (D39, P = 4): the l2l_hi table (85 entries, constants.csl L2L_HI_N_ENTRIES)
+    tables_bcast = ("m2m", "l2l", "l2l_hi") if "l2l_hi" in math else ("m2m", "l2l")
 
     print("[1/4] Binning bodies per PE...")
     bodies_flat, col_len, CELL_BLOCK = build_bodies_tensor(bodies, C, max_bodies_pe)
@@ -760,6 +762,8 @@ def main():
                 "m2m_entries": runner.get_id("ptr_m2m_entries"),
                 "l2l_offsets": runner.get_id("ptr_l2l_offsets"),
                 "l2l_entries": runner.get_id("ptr_l2l_entries"),
+                "l2l_hi_offsets": runner.get_id("ptr_l2l_hi_offsets"),
+                "l2l_hi_entries": runner.get_id("ptr_l2l_hi_entries"),
                 "pass_stats": runner.get_id("ptr_pass_stats"),
                 "pass_stats_all": runner.get_id("ptr_pass_stats_all"),
                 "l_leaf": runner.get_id("ptr_l_leaf"),
@@ -767,7 +771,7 @@ def main():
             }
             print("[3/4] Pushing data...")
             # math tables (broadcast)
-            for nm in ("m2m", "l2l"):
+            for nm in tables_bcast:
                 h2d_bcast_u16(runner, sym[f"{nm}_offsets"], math[nm]["offsets"], rect)
                 h2d_bcast_u16(runner, sym[f"{nm}_entries"], fmm_tables.packed_entries(nm), rect)
 

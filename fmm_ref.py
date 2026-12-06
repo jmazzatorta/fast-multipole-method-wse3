@@ -287,9 +287,9 @@ def compute_solid_harmonics_2p(dx, dy, dz):
     return _solid_harmonics(dx, dy, dz, 2 * P)
 
 
-def compute_irregular_harmonics_2p(dx, dy, dz):
-    """PROPOSED device kernel (not in the CSL): irregular solid harmonics
-    I_l^m(v), order 2P, same buffer layout as compute_solid_harmonics_2p.
+def compute_irregular_harmonics_2p(dx, dy, dz, order=None):
+    """kernels.m2l_harmonics: irregular solid harmonics I_l^m(v), order 2P
+    (or `order`), same buffer layout as compute_solid_harmonics_2p.
     Trig-free Cartesian recurrence, one sqrt and one division:
       I_0^0 = 1/r
       I_m^m = -(2m-1) (x + i y) / r^2 * I_{m-1}^{m-1}
@@ -298,7 +298,7 @@ def compute_irregular_harmonics_2p(dx, dy, dz):
     dx = np.asarray(dx, dtype=f32)
     dy = np.asarray(dy, dtype=f32)
     dz = np.asarray(dz, dtype=f32)
-    order = 2 * P
+    order = 2 * P if order is None else order
     buf = np.zeros(dx.shape + ((order + 1) * (order + 2),), dtype=f32)
     r2 = (dx * dx + dy * dy) + dz * dz
     inv_r2 = f32(1.0) / r2
@@ -867,22 +867,109 @@ def p2p(binned, forces):
 
 
 # --------------------------------------------------------------------------
+# E2 (D39, P = 4): the degree-(P + 1) row of the level-2 locals
+# --------------------------------------------------------------------------
+def m2l_hi_level(m, level, mode="correct", sign=+1):
+    """The degree-(P + 1) row of the M2L at `level` (kernels.m2l_apply_hi):
+    L_{P+1}^p = (-1)^n sum_{n,k} M_n^k W_{n+P+1}^{p+k}, W = irregular harmonics of
+    (-x, y, -z) to degree 2P + 1, v = (x, y, z) = c_t - c_s. Returns
+    (n, n, n, 2 (P + 2)) f32, [Re L^0, Im L^0, Re L^1, ...] with Im L^0 = 0. One
+    real (2 (P + 2), C_BUF_SIZE) matrix per offset, in f64 (a reference, not the
+    device's summation order)."""
+    j, nh = P + 1, 2 * (P + 2)
+    n = 1 << level
+    hi = np.zeros((n, n, n, nh), dtype=f32)
+    bs = BOX_SIZE_AT_LEVEL[level]
+    for d in interaction_offsets(level):
+        mask = _m2l_mask(level, d, mode)
+        if not mask.any():
+            continue
+        fx, fy, fz = get_physical_distances(*[sign * x for x in d], bs)
+        w = compute_irregular_harmonics_2p(np.array([-fx], f32), np.array([fy], f32),
+                                           np.array([-fz], f32), 2 * P + 1)[0].astype(np.float64)
+
+        def W(l, mm):
+            i = _gen_mem_idx(l, abs(mm), 2 * P + 1)
+            c = w[i] + 1j * w[i + 1]
+            return c if mm >= 0 else (-1) ** abs(mm) * np.conj(c)
+        A = np.zeros((nh, C_BUF_SIZE))
+        for p in range(j + 1):
+            for nn in range(P + 1):
+                for k in range(-nn, nn + 1):
+                    if abs(p + k) > nn + j:
+                        continue
+                    c = (-1) ** nn * W(nn + j, p + k)
+                    i = _gen_mem_idx(nn, abs(k), P)
+                    # M_n^k = s (Mr + i t Mi), s = (-1)^|k| and t = -1 for k < 0
+                    s, t = (float((-1) ** abs(k)), -1.0) if k < 0 else (1.0, 1.0)
+                    A[2 * p, i] += s * c.real
+                    A[2 * p, i + 1] -= s * t * c.imag
+                    A[2 * p + 1, i] += s * c.imag
+                    A[2 * p + 1, i + 1] += s * t * c.real
+        A[1] = 0.0
+        T = np.argwhere(mask)
+        S = T - np.asarray(d)[None, :]
+        hi[T[:, 0], T[:, 1], T[:, 2]] += (m[S[:, 0], S[:, 1], S[:, 2]].astype(np.float64) @ A.T).astype(f32)
+    return hi
+
+
+def l2l_hi_level(hi_parent, l_child, parent_level):
+    """L2L of the degree-(P + 1) rows into the order-P children, ACCUMULATING
+    into l_child (pe.csl l2l_z_local at level 2: the second translate with the
+    l2l_hi table and v_buf = [R order P | R_{P+1}^m])."""
+    t = fmm_tables.device_tables()["l2l_hi"]
+    child_level = parent_level + 1
+    vx, vy, vz = get_translation_vector(np.arange(8), child_level)
+    r = _solid_harmonics(-vx, -vy, -vz, P + 1).astype(np.float64)
+    nv = C_BUF_SIZE + 2 * (P + 2)
+    v = np.zeros((8, nv))
+    for mm in range(P + 1):
+        for l in range(mm, P + 1):
+            a = _gen_mem_idx(l, mm, P)
+            v[:, a:a + 2] = r[:, _gen_mem_idx(l, mm, P + 1):_gen_mem_idx(l, mm, P + 1) + 2]
+    for mm in range(P + 2):
+        b = _gen_mem_idx(P + 1, mm, P + 1)
+        v[:, C_BUF_SIZE + 2 * mm:C_BUF_SIZE + 2 * mm + 2] = r[:, b:b + 2]
+    off, ci, vi, sg = t["offsets"], t["source_indices"], t["v_indices"], t["signs"]
+    for bx in (0, 1):
+        for by in (0, 1):
+            for bz in (0, 1):
+                cid = bx | (by << 1) | (bz << 2)
+                B = np.zeros((C_BUF_SIZE, 2 * (P + 2)))
+                for f in range(N_COEFFS):
+                    for e in range(int(off[f]), int(off[f + 1])):
+                        s = [-1.0 if (int(sg[e]) >> b) & 1 else 1.0 for b in range(4)]
+                        a, q = int(ci[e]), int(vi[e])
+                        B[2 * f, a] += s[0] * v[cid, q]
+                        B[2 * f, a + 1] += s[1] * v[cid, q + 1]
+                        B[2 * f + 1, a] += s[2] * v[cid, q + 1]
+                        B[2 * f + 1, a + 1] += s[3] * v[cid, q]
+                src = hi_parent.reshape(-1, hi_parent.shape[-1]).astype(np.float64)
+                sub = l_child[bx::2, by::2, bz::2, :]
+                l_child[bx::2, by::2, bz::2, :] = sub + (src @ B.T).astype(f32).reshape(sub.shape)
+    return l_child
+
+
+# --------------------------------------------------------------------------
 # Full pipeline
 # --------------------------------------------------------------------------
 def downward(mlev, mode="correct", sign=+1, m2l_ops="csl", l2l_ops="csl",
-             tables=None):
+             tables=None, e2=False):
     """M2L at levels 2..TREE_H, then L2L 2 -> ... -> TREE_H.
-    Returns {L: l_L} for L = 2..TREE_H."""
+    Returns {L: l_L} for L = 2..TREE_H. e2 (P = 4, the device since D39): the
+    level-2 locals also get their degree-(P + 1) row, carried by L2L 2 -> 3."""
     kw = dict(mode=mode, sign=sign, ops=m2l_ops, tables=tables)
     llev = {L: m2l_level(mlev[L], L, None, **kw) for L in range(2, TREE_H + 1)}
     for L in range(2, TREE_H):
         l2l_level(llev[L], llev[L + 1], L, l2l_ops, tables)
+        if e2 and L == 2:
+            l2l_hi_level(m2l_hi_level(mlev[2], 2, mode, sign), llev[3], 2)
     return llev
 
 
 def fmm(bodies, mode="correct", sign=+1, m2l_ops="csl", l2l_ops="csl",
         l2p_force_sign=+1, m2m_race=False, far=True, near=True, tables=None,
-        return_parts=False, max_bodies=MAX_BODIES_PE):
+        return_parts=False, max_bodies=MAX_BODIES_PE, e2=False):
     """Full 2.5D FMM. Returns F (N,3) and pot (N,) f32 in input-body order.
     forces = L2P (far) + P2P (near), in the device order (L2P first).
 
@@ -897,7 +984,7 @@ def fmm(bodies, mode="correct", sign=+1, m2l_ops="csl", l2l_ops="csl",
     if far:
         mlev = upward(p2m(binned), tables, device_race=m2m_race)
         levs = downward(mlev, mode=mode, sign=sign, m2l_ops=m2l_ops,
-                        l2l_ops=l2l_ops, tables=tables)
+                        l2l_ops=l2l_ops, tables=tables, e2=e2)
         forces += l2p(binned, levs[TREE_H], l2p_force_sign)
     if near:
         p2p(binned, forces)

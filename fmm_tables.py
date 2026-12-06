@@ -174,6 +174,30 @@ def gen_l2l_tables():
     return _flatten(target)
 
 
+def gen_l2l_hi_tables():
+    """E2 (D39, P = 4): the degree-(P + 1) row of a level-2 local into its order-P children, the terms gen_l2l_tables
+    would add for a parent of order P + 1:
+        Lc_n^k += sum_p Lp_{P+1}^p R_{P+1-n}^{p-k}(w)
+    Source index into the hi slot [Re L^0, Im L^0, Re L^1, ...] (2 |p|); vector index into v_buf of order P followed by
+    the degree-(P + 1) harmonics (kernels.solid_harmonics_hi: C_BUF_SIZE + 2 |m|). 85 entries for P = 4."""
+    j = P + 1
+    c_buf = 2 * N_COEFFS
+    target = {(l, m): [] for l in range(P + 1) for m in range(l + 1)}
+    for n in range(P + 1):
+        for k in range(n + 1):
+            for p in range(-j, j + 1):
+                vl, vm = j - n, p - k
+                if abs(vm) > vl:
+                    continue
+                csr, csi = _src_signs(p)
+                vsr, vsi = _src_signs(vm)
+                vi = get_mem_idx(vl, abs(vm)) if vl <= P else c_buf + 2 * abs(vm)
+                target[(n, k)].append((
+                    2 * abs(p), vi,
+                    pack_signs(csr * vsr, -(csi * vsi), csr * vsi, csi * vsr)))
+    return _flatten(target)
+
+
 def _pack(t, idx_key):
     return {"offsets": np.array(t[0], np.uint16),
             idx_key: np.array(t[1], np.uint16),
@@ -201,10 +225,11 @@ def device_tables():
                   "m2l": _pack(gen_m2l_tables(), "source_indices"),
                   "l2l": _pack(gen_l2l_tables(), "source_indices")}
         if P == 4:
+            _CACHE["l2l_hi"] = _pack(gen_l2l_hi_tables(), "source_indices")
             # M2M_N_ENTRIES / L2L_N_ENTRIES (constants.csl); the M2L table is
             # fmm_ref's: the device has none (kernels.translate_m2l)
             n = table_sizes()
-            assert n == {"m2m": 92, "m2l": 375, "l2l": 105}, n
+            assert n == {"m2m": 92, "m2l": 375, "l2l": 105, "l2l_hi": 85}, n
     return _CACHE
 
 

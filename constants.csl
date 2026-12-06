@@ -67,6 +67,13 @@ const C_BUF_SIZE : u16 = N_COEFFS * 2;                 // 30 at P=4 (interleaved
 const M2M_N_ENTRIES : u16 = m2m_n_entries;
 const L2L_N_ENTRIES : u16 = l2l_n_entries;
 
+// E2 (D39, P = 4): a level-2 local also holds its degree-(P + 1) row, HI_SIZE floats per node after the level-2
+// block of l_coarse; L2L 2 -> 3 adds it to the children through the l2l_hi table (fmm_tables.gen_l2l_hi_tables,
+// 85 entries at P = 4: appliance_compile and appliance_run check the count).
+const E2 : bool = P == 4;
+const HI_SIZE : u16 = if (E2) 2 * (P + 2) else 0;
+const L2L_HI_N_ENTRIES : u16 = if (E2) 85 else 1;
+
 // Number of CSR-style buckets in the operator tables: one per target coeff,
 // plus the trailing offset. offsets[-1] == N_ENTRIES for each table.
 const N_BUCKETS : u16 = N_COEFFS + 1;                  // 16 at P=4
@@ -91,6 +98,10 @@ const MSG_P2P : u16 = 3;
 // more boxes of a level on a PE go in pieces.
 const K_CUBES : u16 = 4;
 const MSG_PAYLOAD_MAX : u16 = K_CUBES * C_BUF_SIZE;    // 120 floats at P=4: a lane slot
+// E2: a move of level-2 locals (L2L 2 -> 3, scatter of a compact M2L2) carries the whole level-2 block, its
+// NODES2 boxes and their hi rows, in one lane slot (ZP <= 2^(H-1) at P = 4).
+const NODES2 : u16 = if (TREE_H - 2 <= LZP) @as(u16, 1) << (LZP - (TREE_H - 2)) else 1;
+comptime { @comptime_assert(!E2 or NODES2 * (C_BUF_SIZE + HI_SIZE) <= MSG_PAYLOAD_MAX); }
 
 // --- Lanes (xport.csl + lane.csl) ----------------------------------------
 // xport.csl owns the colors (3..10), queues (in 2..5, out 2..5) and

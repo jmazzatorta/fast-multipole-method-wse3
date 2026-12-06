@@ -118,6 +118,8 @@ layout {
 
     @export_name("ptr_l2l_offsets", [*]u16, true);
     @export_name("ptr_l2l_entries", [*]u16, true);
+    @export_name("ptr_l2l_hi_offsets", [*]u16, true);
+    @export_name("ptr_l2l_hi_entries", [*]u16, true);
 
     // Per-pass diagnostics and the leaf local expansions for verification.
     @export_name("ptr_pass_stats", [*]u32, true);

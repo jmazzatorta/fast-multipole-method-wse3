@@ -25,12 +25,12 @@ END = "// ---- END GENERATED ----"
 P = 4
 # sha256 of the kernels.csl source that terms() mirrors (M2L constants, m2l_init, m2l_terms_loop); a change there
 # means terms() must be checked again before LOOP_SHA is updated.
-LOOP_SHA = "86760faff71df74d8e24805d7ab2d1b6fe589c05cd80e5ddf2888ea626846bc9"
+LOOP_SHA = "53ea965f5fb59f7ff31776fb818a73cfb63d47eeb9d1f35abf71a2b9536985e4"
 
 
 def terms(p):
     """(off, ai, sa, sb, k != 0) per (n, k), in m2l_terms_loop order: a = sa src[ai], b = sb src[ai + 1]."""
-    r = 2 * p + 1
+    r = 2 * p + 3 if p == 4 else 2 * p + 1   # the master's row width (E2 at P = 4)
     row, acc = [], 0
     for m in range(p + 1):                 # m2l_init: float index of (m, m) in a target
         row.append(acc)
@@ -62,8 +62,9 @@ def w5_starts(p):
 def check_w5_layout(p):
     """The moves of kernels.m2l_build_w5 (ascending n, M2L_W5_ROWS rows from master row P - n, column n, to start[n])
     leave in every slot the apply reads the master element (r' + P - n, c + n), and stay inside both arrays."""
-    r, w, rows = 2 * p + 1, p + 1, 3 * p + 1
-    w_len, pad = (3 * p + 1) * r, p * r
+    r, w, rows = 2 * p + 3, p + 1, 3 * p + 1          # E2 master at P = 4: row width 2P + 3, rows -P .. 2P + 1
+    w_len = (3 * p + 2) * r
+    pad = 4 * p * r + p + 1 - w_len
     starts, total = w5_starts(p)
     assert all(s % 2 == 0 for s in starts) and total % 2 == 0 and w % 2 == 1, "z-flip parity needs even starts, odd width"
     slot = {}
@@ -85,7 +86,7 @@ def mirrored(text):
     consts = "\n".join(l for l in text.splitlines() if l.startswith("const M2L_"))
     def fn(name, stop):
         return text[text.index(name):text.index(stop, text.index(name))]
-    return (consts + fn("fn m2l_init()", "// Rows m >= 0 of W.") + fn("fn m2l_terms_loop(", "\n}\n")
+    return (consts + fn("fn m2l_init()", "// Rows m >= 0 of W") + fn("fn m2l_terms_loop(", "\n}\n")
             + fn("fn m2l_build_w5(", "\n}\n") + fn("fn m2l_zflip(", "\n}\n") + fn("fn m2l_copy_out(", "\n}\n"))
 
 

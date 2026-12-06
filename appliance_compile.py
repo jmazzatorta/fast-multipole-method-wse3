@@ -138,6 +138,10 @@ def main():
     tsz = fmm_tables.table_sizes()
     for op in ("m2m", "l2l"):
         fmm_tables.packed_entries(op)   # raises if the order's indices do not fit the u16 entries (P > 6)
+    if args.P == 4:
+        # E2 (D39): constants.csl L2L_HI_N_ENTRIES
+        assert tsz["l2l_hi"] == 85, f"l2l_hi table {tsz['l2l_hi']} entries != 85 of constants.csl"
+        fmm_tables.packed_entries("l2l_hi")
 
     cslc_opts = (
         f"--arch=wse3 "
