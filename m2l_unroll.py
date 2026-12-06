@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Writes the unrolled M2L apply of kernels.csl (between the GENERATED markers).
 
-kernels.m2l_apply at P = 4 runs the (n, k) loop of the rectangular M2L unrolled: one constant W DSD per
-offset (no @increment_dsd_offset at run time), the source index and the signs of every term fixed at
-compile time. The @fmacs are the loop's, in the loop's order, so the result is the same bit for bit.
+kernels.m2l_apply at P = 4 runs the (n, k) loop of the rectangular M2L unrolled (D34) on the W5 copies (D35):
+W copied once per n (columns n .. n + P, rows r' = 0 .. P + 2n of the master, row width P + 1), packed at even
+starts, so every term is one @fmacs of (P + 1)^2 floats instead of P (2P + 1) + P + 1, on a constant DSD (no
+@increment_dsd_offset at run time), with the source index and the signs fixed at compile time. The @fmacs are the
+loop's, in the loop's order, on the same W values, so the result is the same bit for bit.
 Only P = 4 is unrolled: the P = 5 builds keep the loop (the P = 5 block, 132 @fmacs, is estimated at ≈ 2.7 KB
 against 0.8 KB free at K128P5, link check 05/12). kernels.csl asserts P >= 4: the block's DSDs reach index 117.
 
@@ -23,7 +25,7 @@ END = "// ---- END GENERATED ----"
 P = 4
 # sha256 of the kernels.csl source that terms() mirrors (M2L constants, m2l_init, m2l_terms_loop); a change there
 # means terms() must be checked again before LOOP_SHA is updated.
-LOOP_SHA = "ac9dbbc0fdcc49b2e3cabd2f17765678792c28ae779caa395aa037131d55a2e9"
+LOOP_SHA = "8198be0074ad2de9c513e54eb5babd7281da48c192247608da3de970a56f38e3"
 
 
 def terms(p):
@@ -46,6 +48,17 @@ def terms(p):
     return out
 
 
+def w5_starts(p):
+    """Start of each copy W_n (even, for the stride-2 z-flip) and the total floats per part."""
+    w = p + 1
+    starts, at = [], 0
+    for n in range(p + 1):
+        starts.append(at)
+        at += (p + 2 * n + 1) * w
+        at += at & 1
+    return starts, at
+
+
 def mirrored(text):
     """The kernels.csl lines terms() reproduces: the M2L layout constants, m2l_init and m2l_terms_loop."""
     consts = "\n".join(l for l in text.splitlines() if l.startswith("const M2L_"))
@@ -60,22 +73,31 @@ def scalar(sign, index):
 
 def block(p):
     tt = terms(p)
-    offs = sorted({off for off, *_ in tt})
+    w = p + 1
+    starts, total = w5_starts(p)
+    nk = [(n, k) for n in range(p + 1) for k in range(-n, n + 1)]
+    offs = [starts[n] + (k + n) * w for n, k in nk]
     out = [BEGIN,
-           f"// P = {p}: {len(tt)} terms, {sum(2 + 2 * kn for *_, kn in tt)} @fmacs on {2 * len(offs)} constant W DSDs;",
-           "// the (n, k) loop of m2l_terms_loop with every offset and sign fixed (same @fmacs, same order)."]
-    for off in offs:
-        out.append(f"const m2l_dwr_{off} = @get_dsd(mem1d_dsd, .{{ .tensor_access = |ix|{{M2L_L_LEN}} -> m2l_wr[ix + {off}] }});")
-        out.append(f"const m2l_dwi_{off} = @get_dsd(mem1d_dsd, .{{ .tensor_access = |ix|{{M2L_L_LEN}} -> m2l_wi[ix + {off}] }});")
-    out += ["", f"fn m2l_terms_p{p}(src: [*]f32) void {{"]
-    for t, (off, ai, sa, sb, kn) in enumerate(tt):
+           f"// P = {p}: the W5 copies (starts {starts}, {total} floats per part) and {len(tt)} terms, "
+           f"{sum(2 + 2 * kn for *_, kn in tt)} @fmacs of {w * w} floats;",
+           "// the (n, k) loop of m2l_terms_loop with every offset and sign fixed (same @fmacs, same order).",
+           f"const M2L_W5_LEN : u16 = if (P == {p}) {total} else 2;",
+           "const M2L_W5_LEN_I : i16 = @as(i16, M2L_W5_LEN);",
+           f"var m2l_w5_start = [{p + 1}]u16 {{ {', '.join(str(x) for x in starts)} }};",
+           "var m2l_w5 = @zeros([2 * M2L_W5_LEN]f32);       // [real copies | imaginary copies]",
+           "",
+           f"fn m2l_terms_w{w}(src: [*]f32) void {{"]
+    for off in sorted(set(offs)):
+        out.append(f"    const dr{off} = @get_dsd(mem1d_dsd, .{{ .tensor_access = |ix|{{M2L_L5_LEN}} -> m2l_w5[ix + {off}] }});")
+        out.append(f"    const di{off} = @get_dsd(mem1d_dsd, .{{ .tensor_access = |ix|{{M2L_L5_LEN}} -> m2l_w5[ix + M2L_W5_LEN_I + {off}] }});")
+    for t, ((_, ai, sa, sb, kn), off) in enumerate(zip(tt, offs)):
         out.append(f"    const ta{t} : f32 = {scalar(sa, ai)};")
-        out.append(f"    @fmacs(m2l_lr_dsd, m2l_lr_dsd, m2l_dwr_{off}, ta{t});")
-        out.append(f"    @fmacs(m2l_li_dsd, m2l_li_dsd, m2l_dwi_{off}, ta{t});")
+        out.append(f"    @fmacs(m2l_l5r_dsd, m2l_l5r_dsd, dr{off}, ta{t});")
+        out.append(f"    @fmacs(m2l_l5i_dsd, m2l_l5i_dsd, di{off}, ta{t});")
         if kn:
             out.append(f"    const tb{t} : f32 = {scalar(sb, ai + 1)};")
-            out.append(f"    @fmacs(m2l_lr_dsd, m2l_lr_dsd, m2l_dwi_{off}, -tb{t});")
-            out.append(f"    @fmacs(m2l_li_dsd, m2l_li_dsd, m2l_dwr_{off}, tb{t});")
+            out.append(f"    @fmacs(m2l_l5r_dsd, m2l_l5r_dsd, di{off}, -tb{t});")
+            out.append(f"    @fmacs(m2l_l5i_dsd, m2l_l5i_dsd, dr{off}, tb{t});")
     out += ["}", END]
     return "\n".join(out)
 
@@ -96,7 +118,7 @@ def main():
         return 0 if same and loop_ok else 1
     with open(TARGET, "w") as f:
         f.write(new)
-    print(f"m2l_unroll: m2l_terms_p{P} written into {TARGET}")
+    print(f"m2l_unroll: m2l_terms_w{P + 1} and the W5 constants written into {TARGET}")
     return 0
 
 
