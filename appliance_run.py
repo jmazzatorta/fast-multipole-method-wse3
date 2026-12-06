@@ -955,7 +955,9 @@ def main():
             if not ok and err is None:
                 err = "verification failed"
 
-    if forces_3d is not None:
+    # The forces share their buffer with the M2L W5 copies (D37): they hold forces only once the last L2L pass
+    # completed (it prepares P2P, which zeroes them); before that the buffer holds M2L data, not saved.
+    if forces_3d is not None and STEP_L2P - 2 in completed:
         np.save(os.path.join(run_dir, "forces_device.npy"), forces_3d)
         if s_phys is not None and STEP_L2P in completed:
             # (N, 4) fx, fy, fz, pot per body in the --bodies order, physical
