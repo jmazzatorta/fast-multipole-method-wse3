@@ -182,7 +182,7 @@ comptime { @comptime_assert(P >= 4); }
 const M2L_W5 : u16 = P + 1;
 const M2L_W5_ROWS : u16 = 3 * P + 1;
 const M2L_L5_LEN : u16 = M2L_W5 * M2L_W5;
-const M2L_W_PAD : u16 = if (P == 4) 4 * M2L_R else 0;
+const M2L_W_PAD : u16 = if (P == 4) P * M2L_R else 0;   // the copy of n = 0 reads P rows past the master
 var m2l_wr = @zeros([M2L_W_LEN + M2L_W_PAD]f32);
 var m2l_wi = @zeros([M2L_W_LEN + M2L_W_PAD]f32);
 var m2l_lr = @zeros([M2L_L_LEN]f32);
@@ -570,7 +570,7 @@ fn m2l_terms_loop(src: [*]f32) void {
 
 // Into the interleaved triangular target from the L rectangle of row width `width` (M2L_R, or M2L_W5 for W5);
 // Im L^0 is zero by structure.
-fn m2l_copy_out(tgt: [*]f32, width: u16) void {
+fn m2l_copy_out(tgt: [*]f32, comptime width: u16) void {
     for (@range(u16, P + 1)) |p| {
         const base : u16 = m2l_row[p];
         const at : u16 = p * width + p;

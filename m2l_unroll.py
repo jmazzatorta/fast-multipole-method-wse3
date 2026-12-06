@@ -7,7 +7,7 @@ starts, so every term is one @fmacs of (P + 1)^2 floats instead of P (2P + 1) + 
 @increment_dsd_offset at run time), with the source index and the signs fixed at compile time. The @fmacs are the
 loop's, in the loop's order, on the same W values, so the result is the same bit for bit.
 Only P = 4 is unrolled: the P = 5 builds keep the loop (the P = 5 block, 132 @fmacs, is estimated at ≈ 2.7 KB
-against 0.8 KB free at K128P5, link check 05/12). kernels.csl asserts P >= 4: the block's DSDs reach index 117.
+against 0.8 KB free at K128P5, link check 05/12). kernels.csl asserts P >= 4 (orders below 4 are not supported).
 
     python3 m2l_unroll.py            # rewrite the block in kernels.csl
     python3 m2l_unroll.py --check    # exit 1 if the block is stale, or if m2l_init / m2l_terms_loop / the M2L
@@ -25,7 +25,7 @@ END = "// ---- END GENERATED ----"
 P = 4
 # sha256 of the kernels.csl source that terms() mirrors (M2L constants, m2l_init, m2l_terms_loop); a change there
 # means terms() must be checked again before LOOP_SHA is updated.
-LOOP_SHA = "8198be0074ad2de9c513e54eb5babd7281da48c192247608da3de970a56f38e3"
+LOOP_SHA = "b60255c98539e81beacd086471ed7d143537bb90a2b3167d3dc0f3a26dd89584"
 
 
 def terms(p):
@@ -59,12 +59,34 @@ def w5_starts(p):
     return starts, at
 
 
+def check_w5_layout(p):
+    """The moves of kernels.m2l_build_w5 (ascending n, M2L_W5_ROWS rows from master row P - n, column n, to start[n])
+    leave in every slot the apply reads the master element (r' + P - n, c + n), and stay inside both arrays."""
+    r, w, rows = 2 * p + 1, p + 1, 3 * p + 1
+    w_len, pad = (3 * p + 1) * r, p * r
+    starts, total = w5_starts(p)
+    assert all(s % 2 == 0 for s in starts) and total % 2 == 0 and w % 2 == 1, "z-flip parity needs even starts, odd width"
+    slot = {}
+    for n in range(p + 1):
+        for rr in range(rows):
+            for c in range(w):
+                src, dst = (p - n + rr) * r + n + c, starts[n] + rr * w + c
+                assert src < w_len + pad and dst < total, (n, rr, c)
+                slot[dst] = src
+    for n in range(p + 1):
+        for rr in range(p + 2 * n + 1):
+            for c in range(w):
+                assert slot[starts[n] + rr * w + c] == (rr + p - n) * r + c + n, (n, rr, c)
+
+
 def mirrored(text):
-    """The kernels.csl lines terms() reproduces: the M2L layout constants, m2l_init and m2l_terms_loop."""
+    """The kernels.csl code terms() and the W5 layout rely on: the M2L constants, m2l_init, m2l_terms_loop,
+    m2l_build_w5, m2l_zflip and m2l_copy_out."""
     consts = "\n".join(l for l in text.splitlines() if l.startswith("const M2L_"))
-    init = text[text.index("fn m2l_init()"):text.index("// Rows m >= 0 of W.")]
-    loop = text[text.index("fn m2l_terms_loop("):text.index("// Into the interleaved triangular target")]
-    return consts + init + loop
+    def fn(name, stop):
+        return text[text.index(name):text.index(stop, text.index(name))]
+    return (consts + fn("fn m2l_init()", "// Rows m >= 0 of W.") + fn("fn m2l_terms_loop(", "\n}\n")
+            + fn("fn m2l_build_w5(", "\n}\n") + fn("fn m2l_zflip(", "\n}\n") + fn("fn m2l_copy_out(", "\n}\n"))
 
 
 def scalar(sign, index):
@@ -72,6 +94,7 @@ def scalar(sign, index):
 
 
 def block(p):
+    check_w5_layout(p)
     tt = terms(p)
     w = p + 1
     starts, total = w5_starts(p)
