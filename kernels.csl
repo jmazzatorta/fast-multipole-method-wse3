@@ -295,17 +295,18 @@ fn m2l_prepare(dx: f32, dy: f32, dz: f32) void {
     }
 }
 
-// The W5 copies from the master: one 2D move per (part, n), a single call site; ascending n (see M2L_W5).
+// The W5 copies from the master: one 2D move per (part, n), ascending n (see M2L_W5). The base of a DSD must be an
+// array element, so the real and imaginary parts are two explicit moves (no if around a multi-dimensional DSD).
 fn m2l_build_w5() void {
     const src2 = @get_dsd(mem4d_dsd, .{ .tensor_access = |r, c|{M2L_W5_ROWS, M2L_W5} -> m2l_wr[r * M2L_R_I + c] });
     const dst2 = @get_dsd(mem4d_dsd, .{ .tensor_access = |r, c|{M2L_W5_ROWS, M2L_W5} -> m2l_w5[r * @as(i16, M2L_W5) + c] });
-    for (@range(u16, 2)) |part| {
-        const master = if (part == 0) @ptrcast([*]f32, &m2l_wr) else @ptrcast([*]f32, &m2l_wi);
-        for (@range(u16, P + 1)) |n| {
-            const from : u16 = (P - n) * M2L_R + n;
-            const to : u16 = part * M2L_W5_LEN + m2l_w5_start[n];
-            @fmovs(@set_dsd_base_addr(dst2, @ptrcast([*]f32, &m2l_w5[to])), @set_dsd_base_addr(src2, &master[from]));
-        }
+    for (@range(u16, P + 1)) |n| {
+        const from : u16 = (P - n) * M2L_R + n;
+        const to : u16 = m2l_w5_start[n];
+        @fmovs(@set_dsd_base_addr(dst2, @ptrcast([*]f32, &m2l_w5[to])),
+               @set_dsd_base_addr(src2, @ptrcast([*]f32, &m2l_wr[from])));
+        @fmovs(@set_dsd_base_addr(dst2, @ptrcast([*]f32, &m2l_w5[to + M2L_W5_LEN])),
+               @set_dsd_base_addr(src2, @ptrcast([*]f32, &m2l_wi[from])));
     }
 }
 
