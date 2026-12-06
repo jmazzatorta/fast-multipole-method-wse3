@@ -5,7 +5,7 @@ Replaces fmm25d_data.pkl: the device and the NumPy reference (fmm_ref.py) both
 get their tables from device_tables(). The generators are the ones of the
 former gen_agendas25d.py (math part only; the routing agendas are obsolete).
 
-Format of each table (the contract with kernels.csl `translate`):
+Format of each table (host side; the device gets packed_entries, one u16 per entry):
   offsets     u16[N_COEFFS+1]  CSR over target coefficients (m outer, l inner)
   *_indices   u16[n]           float index of the source coefficient (re part)
   v_indices   u16[n]           float index of the translation-vector harmonic
@@ -183,7 +183,7 @@ def _pack(t, idx_key):
 
 def packed_entries(op):
     """The device form of a translation table (D38): one u16 per entry, source float index in bits 0-5,
-    vector float index in bits 6-11, the four sign bits in 12-15 (indices < 64 up to P = 5)."""
+    vector float index in bits 6-11, the four sign bits in 12-15 (indices <= C_BUF_SIZE - 2 < 64: P <= 6)."""
     t = device_tables()[op]
     a = t["child_indices" if op == "m2m" else "source_indices"].astype(np.uint32)
     v = t["v_indices"].astype(np.uint32)

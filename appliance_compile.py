@@ -136,6 +136,8 @@ def main():
     zmp_tables.configure(C, args.P, zp, args.block_lbw, args.sweep_lmin)
     fmm_tables.set_order(args.P)
     tsz = fmm_tables.table_sizes()
+    for op in ("m2m", "l2l"):
+        fmm_tables.packed_entries(op)   # raises if the order's indices do not fit the u16 entries (P > 6)
 
     cslc_opts = (
         f"--arch=wse3 "
