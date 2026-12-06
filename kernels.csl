@@ -113,15 +113,16 @@ fn compute_solid_harmonics(dx: f32, dy: f32, dz: f32, buf: *[C_BUF_SIZE]f32) voi
 // --- M2M Translation (PACKED SIGNS) ---
 //
 // Pure function: translates a child multipole into its parent using the
-// precomputed sparse table (offsets / child_indices / v_indices / signs). It
+// precomputed sparse table (offsets / packed entries). It
 // knows nothing about where the data physically lives. In 2.5D the caller has
 // already brought the source expansion into local SRAM (via a plane exchange);
 // the accumulation here is identical to 3D.
 
 // --- Sparse translation (M2M / L2L; M2L: m2l_apply) ---
 //
-// One expansion through a precomputed CSR operator table (offsets + source/v
-// indices + packed signs). Pointers are unsized [*]T: the loop is CSR-bounded by
+// One expansion through a precomputed CSR operator table: offsets, and one u16 per
+// entry with the source float index (bits 0-5), the v_buf float index (6-11) and
+// the four sign bits (12-15). Pointers are unsized [*]T: the loop is CSR-bounded by
 // `offsets`, so the compile-time array length is never used in the body.
 //   src_buf = the source expansion (child for M2M, parent for L2L); tgt_buf = the
 //   target it accumulates (+=) into; v_buf = translation-vector harmonics.
@@ -130,9 +131,7 @@ fn translate(
     src_buf: [*]f32,
     tgt_buf: [*]f32,
     offsets: [*]u16,
-    src_indices: [*]u16,
-    v_indices: [*]u16,
-    signs: [*]u32
+    entries: [*]u16
 ) void {
     for (@range(u16, N_COEFFS)) |f_idx| {
         var accum_r: f32 = 0.0;
@@ -140,13 +139,14 @@ fn translate(
         const start_idx: u16 = offsets[f_idx];
         const end_idx: u16 = offsets[f_idx + 1];
         for (@range(u16, start_idx, end_idx, 1)) |i| {
-            const ci: u16 = src_indices[i];
+            const e: u16 = entries[i];
+            const ci: u16 = e & 63;
             const c_r: f32 = src_buf[ci];
             const c_i: f32 = src_buf[ci + 1];
-            const vi: u16 = v_indices[i];
+            const vi: u16 = (e >> 6) & 63;
             const v_r: f32 = v_buf[vi];
             const v_i: f32 = v_buf[vi + 1];
-            const s: u16 = @as(u16, signs[i] & 0xFFFF);
+            const s: u16 = e >> 12;
             const s_rr: f32 = decode_sign(s, 0);
             const s_ri: f32 = decode_sign(s, 1);
             const s_ir: f32 = decode_sign(s, 2);

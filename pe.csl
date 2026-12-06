@@ -118,20 +118,16 @@ var center_x : f32 = 0.0;   // (pe_x + 0.5) * cell_size, fixed for column
 var center_y : f32 = 0.0;   // (pe_y + 0.5) * cell_size, fixed for column
 
 // ===========================================================================
-// OPERATOR TABLES (math block, loaded by host via memcpy; device buffers u32)
+// OPERATOR TABLES (math block, loaded by host via memcpy)
 // ===========================================================================
-// Identical to 3D: these are the reused, geometry-independent tables. Signs are
-// 4 bits packed into a u32 (upper 16 bits zero, memcpy requires u32 device
-// buffers). Same per PE (not scaling with C). M2L has no table (kernels.m2l_apply).
+// The reused, geometry-independent tables, one u16 per entry (D38: source index,
+// vector index and the four sign bits, fmm_tables.packed_entries). Same per PE
+// (not scaling with C). M2L has no table (kernels.m2l_apply).
 export var m2m_offsets       = @zeros([cons.N_BUCKETS]u16);
-export var m2m_child_indices = @zeros([cons.M2M_N_ENTRIES]u16);
-export var m2m_v_indices     = @zeros([cons.M2M_N_ENTRIES]u16);
-export var m2m_signs         = @zeros([cons.M2M_N_ENTRIES]u32);
+export var m2m_entries       = @zeros([cons.M2M_N_ENTRIES]u16);
 
 export var l2l_offsets        = @zeros([cons.N_BUCKETS]u16);
-export var l2l_source_indices = @zeros([cons.L2L_N_ENTRIES]u16);
-export var l2l_v_indices      = @zeros([cons.L2L_N_ENTRIES]u16);
-export var l2l_signs          = @zeros([cons.L2L_N_ENTRIES]u32);
+export var l2l_entries        = @zeros([cons.L2L_N_ENTRIES]u16);
 
 
 // ===========================================================================
@@ -1668,8 +1664,7 @@ fn m2m_z_local(child_level: u16) void {
         var par = @ptrcast(*[cons.C_BUF_SIZE]f32, &parent_m.*[pn * cons.C_BUF_SIZE]);
         kernels.translate(
             @ptrcast([*]f32, &v_buf[0]), @ptrcast([*]f32, &child.*[0]), @ptrcast([*]f32, &par.*[0]),
-            @ptrcast([*]u16, &m2m_offsets[0]), @ptrcast([*]u16, &m2m_child_indices[0]),
-            @ptrcast([*]u16, &m2m_v_indices[0]), @ptrcast([*]u32, &m2m_signs[0]));
+            @ptrcast([*]u16, &m2m_offsets[0]), @ptrcast([*]u16, &m2m_entries[0]));
     }
 }
 
@@ -1707,8 +1702,7 @@ fn l2l_z_local(parent_level: u16) void {
         var child = @ptrcast(*[cons.C_BUF_SIZE]f32, &child_l.*[cn * cons.C_BUF_SIZE]);
         kernels.translate(
             @ptrcast([*]f32, &v_buf[0]), @ptrcast([*]f32, &par.*[0]), @ptrcast([*]f32, &child.*[0]),
-            @ptrcast([*]u16, &l2l_offsets[0]), @ptrcast([*]u16, &l2l_source_indices[0]),
-            @ptrcast([*]u16, &l2l_v_indices[0]), @ptrcast([*]u32, &l2l_signs[0]));
+            @ptrcast([*]u16, &l2l_offsets[0]), @ptrcast([*]u16, &l2l_entries[0]));
     }
 }
 
@@ -2038,15 +2032,11 @@ var ptr_forces_col : [*]f32 = &kernels.m2l_w5;
 var ptr_fmm_done : [*]u32 = &fmm_done;
 
 var ptr_m2m_offsets : [*]u16 = &m2m_offsets;
-var ptr_m2m_child_indices : [*]u16 = &m2m_child_indices;
-var ptr_m2m_v_indices : [*]u16 = &m2m_v_indices;
-var ptr_m2m_signs : [*]u32 = &m2m_signs;
+var ptr_m2m_entries : [*]u16 = &m2m_entries;
 
 
 var ptr_l2l_offsets : [*]u16 = &l2l_offsets;
-var ptr_l2l_source_indices : [*]u16 = &l2l_source_indices;
-var ptr_l2l_v_indices : [*]u16 = &l2l_v_indices;
-var ptr_l2l_signs : [*]u32 = &l2l_signs;
+var ptr_l2l_entries : [*]u16 = &l2l_entries;
 
 var ptr_pass_stats : [*]u32 = &pass_stats;
 var ptr_pass_stats_all : [*]u32 = &pass_stats_all;
@@ -2094,15 +2084,11 @@ comptime {
     @bind_local_task(chain_step, chain_id);
 
     @export_symbol(ptr_m2m_offsets, "ptr_m2m_offsets");
-    @export_symbol(ptr_m2m_child_indices, "ptr_m2m_child_indices");
-    @export_symbol(ptr_m2m_v_indices, "ptr_m2m_v_indices");
-    @export_symbol(ptr_m2m_signs, "ptr_m2m_signs");
+    @export_symbol(ptr_m2m_entries, "ptr_m2m_entries");
 
 
     @export_symbol(ptr_l2l_offsets, "ptr_l2l_offsets");
-    @export_symbol(ptr_l2l_source_indices, "ptr_l2l_source_indices");
-    @export_symbol(ptr_l2l_v_indices, "ptr_l2l_v_indices");
-    @export_symbol(ptr_l2l_signs, "ptr_l2l_signs");
+    @export_symbol(ptr_l2l_entries, "ptr_l2l_entries");
 
     @export_symbol(ptr_pass_stats, "ptr_pass_stats");
     @export_symbol(ptr_pass_stats_all, "ptr_pass_stats_all");

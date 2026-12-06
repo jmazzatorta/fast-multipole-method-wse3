@@ -113,15 +113,11 @@ layout {
     // symbol table. The buffers remain as plain `var` in pe.csl.
 
     @export_name("ptr_m2m_offsets", [*]u16, true);
-    @export_name("ptr_m2m_child_indices", [*]u16, true);
-    @export_name("ptr_m2m_v_indices", [*]u16, true);
-    @export_name("ptr_m2m_signs", [*]u32, true);
+    @export_name("ptr_m2m_entries", [*]u16, true);
 
 
     @export_name("ptr_l2l_offsets", [*]u16, true);
-    @export_name("ptr_l2l_source_indices", [*]u16, true);
-    @export_name("ptr_l2l_v_indices", [*]u16, true);
-    @export_name("ptr_l2l_signs", [*]u32, true);
+    @export_name("ptr_l2l_entries", [*]u16, true);
 
     // Per-pass diagnostics and the leaf local expansions for verification.
     @export_name("ptr_pass_stats", [*]u32, true);

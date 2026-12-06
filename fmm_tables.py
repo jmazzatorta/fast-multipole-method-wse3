@@ -181,6 +181,17 @@ def _pack(t, idx_key):
             "signs": np.array(t[3], np.uint32)}
 
 
+def packed_entries(op):
+    """The device form of a translation table (D38): one u16 per entry, source float index in bits 0-5,
+    vector float index in bits 6-11, the four sign bits in 12-15 (indices < 64 up to P = 5)."""
+    t = device_tables()[op]
+    a = t["child_indices" if op == "m2m" else "source_indices"].astype(np.uint32)
+    v = t["v_indices"].astype(np.uint32)
+    s = t["signs"]
+    assert a.max() < 64 and v.max() < 64 and s.max() < 16, f"{op} table does not pack"
+    return (a | (v << 6) | (s << 12)).astype(np.uint16)
+
+
 def device_tables():
     """dict op -> table dict, op in m2m (key child_indices), m2l and l2l (key
     source_indices). Same layout the former pickle had under data['math']."""

@@ -105,12 +105,6 @@ def h2d_bcast_u16(runner, sym, arr_u16, rect):
     _h2d(runner, sym, lambda y0, h: np.broadcast_to(a, (h, rect[0], len(a))),
          rect, len(a), MemcpyDataType.MEMCPY_16BIT)
 
-def h2d_bcast_u32(runner, sym, arr_u32, rect):
-    """u32 device buffer, broadcast (e.g. packed signs)."""
-    a = arr_u32.astype(np.uint32)
-    _h2d(runner, sym, lambda y0, h: np.broadcast_to(a, (h, rect[0], len(a))),
-         rect, len(a), MemcpyDataType.MEMCPY_32BIT)
-
 def h2d_per_pe_u32(runner, sym, tensor, rect, words_per_pe):
     t = tensor.reshape(rect[1], rect[0], words_per_pe)
     _h2d(runner, sym, lambda y0, h: t[y0:y0 + h], rect, words_per_pe,
@@ -742,8 +736,6 @@ def main():
     for nm in ("m2m", "l2l"):
         nc = int(compile_data["params"][f"{nm}_n_entries"])
         assert sizes[nm] == nc, f"{nm} table {sizes[nm]} entries != compiled {nc}: recompile"
-        s = math[nm]["signs"]
-        assert s.dtype == np.uint32 and s.max() <= 15, f"{nm} signs bad"
 
     print("[1/4] Binning bodies per PE...")
     bodies_flat, col_len, CELL_BLOCK = build_bodies_tensor(bodies, C, max_bodies_pe)
@@ -765,13 +757,9 @@ def main():
                 "forces_col": runner.get_id("ptr_forces_col"),
                 "fmm_done":   runner.get_id("ptr_fmm_done"),
                 "m2m_offsets": runner.get_id("ptr_m2m_offsets"),
-                "m2m_child_indices": runner.get_id("ptr_m2m_child_indices"),
-                "m2m_v_indices": runner.get_id("ptr_m2m_v_indices"),
-                "m2m_signs": runner.get_id("ptr_m2m_signs"),
+                "m2m_entries": runner.get_id("ptr_m2m_entries"),
                 "l2l_offsets": runner.get_id("ptr_l2l_offsets"),
-                "l2l_source_indices": runner.get_id("ptr_l2l_source_indices"),
-                "l2l_v_indices": runner.get_id("ptr_l2l_v_indices"),
-                "l2l_signs": runner.get_id("ptr_l2l_signs"),
+                "l2l_entries": runner.get_id("ptr_l2l_entries"),
                 "pass_stats": runner.get_id("ptr_pass_stats"),
                 "pass_stats_all": runner.get_id("ptr_pass_stats_all"),
                 "l_leaf": runner.get_id("ptr_l_leaf"),
@@ -779,13 +767,9 @@ def main():
             }
             print("[3/4] Pushing data...")
             # math tables (broadcast)
-            for nm, keys in (("m2m", ("offsets","child_indices","v_indices")),
-                             ("l2l", ("offsets","source_indices","v_indices"))):
+            for nm in ("m2m", "l2l"):
                 h2d_bcast_u16(runner, sym[f"{nm}_offsets"], math[nm]["offsets"], rect)
-                idxkey = "child_indices" if nm == "m2m" else "source_indices"
-                h2d_bcast_u16(runner, sym[f"{nm}_{idxkey}"], math[nm][idxkey], rect)
-                h2d_bcast_u16(runner, sym[f"{nm}_v_indices"], math[nm]["v_indices"], rect)
-                h2d_bcast_u32(runner, sym[f"{nm}_signs"], math[nm]["signs"], rect)
+                h2d_bcast_u16(runner, sym[f"{nm}_entries"], fmm_tables.packed_entries(nm), rect)
 
             # bodies (per-PE)
             h2d_per_pe_u32(runner, sym["bodies_col"], bodies_flat, rect, col_len)
