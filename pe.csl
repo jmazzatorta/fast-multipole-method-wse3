@@ -1231,11 +1231,13 @@ fn m2l_dz(i: u16) i16 {
 // columns wide, s = 2^(H-L)): broadcast, the sweep (SWEEP, M2 mode), reduce, in one pass, on the
 // 2 x 2 columns (u, v) = (pe_x mod s, pe_y mod s) < 2 of each holder's square, every chunk:
 //   broadcast x: from (0, 0) east one column, copy into the level-L m slot; y: from v = 0,
-//      u < 2 south one column, copy. The helpers (not (0, 0)) zero their level-L l first.
+//      u < 2 south one column, copy. The helpers' level-L l is still zero (clear_level_buffers at
+//      P2M; no pass before M2L L writes it), so their partial locals start from zero.
 //   reduce y: from v = 1 north one column, add into the level-L l slot; x: from (1, 0) west one
 //      column, add. The holder ends with the sum of the four partial locals.
-// The slots of the helpers are level-L staging slots: their m is free after the last M2M, their l
-// is overwritten by the L2L copy (L -> L+1) before anything reads it. A chunk with more than
+// The slots of the helpers are level-L staging slots: their m is free after the last M2M; their l
+// is never read again (s >= 4: they hold no level-(L+1) box), or overwritten by the L2L copy
+// (L -> L+1) before anything reads it (s = 2). A chunk with more than
 // K_CUBES boxes moves them in pieces, as an M2M.
 //
 // pass_stats in a shift pass: [0] shifts ended here [1] horizontal sends [2] vertical
@@ -1380,12 +1382,6 @@ fn sf_m2_begin(mode: u16) void {
     sf_npc = (level_nodes(sf_lv) + cons.K_CUBES - 1) / cons.K_CUBES;
     sf_ph = 0;
     sf_phase_begin();
-    const m1 : u16 = sf_s - 1;
-    if (mode == SF_BCAST and (pe_x & m1) < 2 and (pe_y & m1) < 2 and ((pe_x | pe_y) & m1) != 0) {
-        // a helper: its partial locals start from zero
-        const l : [*]f32 = @ptrcast([*]f32, l_level_ptr(sf_lv));
-        for (@range(u16, level_nodes(sf_lv) * cons.C_BUF_SIZE)) |i| { l[i] = 0.0; }
-    }
     p_r = xp.xp_slot(DIR_E);
     p_t = xp.xp_slot(DIR_N);
     sw_pend = 0;
