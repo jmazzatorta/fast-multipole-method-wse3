@@ -28,7 +28,7 @@ param zp_log : u16;
 param blk_lbw : u16;
 param blk_lbh : u16;
 // M2L levels L >= sweep_lmin are swept at their own pitch, the ones below compacted (pe.csl
-// SHIFT, D32); only max(2, tree_h - zp_log) is valid.
+// SHIFT, D32); max(2, tree_h - zp_log), or tree_h - zp_log + 1 (D43: boxes ZP tall compacted too).
 param sweep_lmin : u16;
 const cell_size : f32 = prob_range / @as(f32, cells_per_side);
 

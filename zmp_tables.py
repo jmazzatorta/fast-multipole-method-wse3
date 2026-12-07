@@ -15,7 +15,7 @@ and to the chunk of its lowest cell, k = (bz * e) // ZP:
 Every pass is a lockstep program on the static lanes, the same on every PE, with no
 message table (the D17 tables this module generated before are in the history of fmm/):
   M2L levels >= sweep_lmin and P2P: sweeps (sweep_walk, sweep_expected);
-  M2L levels below it (boxes taller than ZP): compacted, gather + sweep + scatter
+  M2L levels below it (boxes taller than ZP, or ZP tall with D43): compacted, gather + sweep + scatter
       (coarse_shifts; counted in sweep_expected);
   M2 levels (m2_level, D40): broadcast + sweep on the 2 x 2 helper columns + reduce
       (m2_shifts; counted in sweep_expected);
@@ -40,8 +40,9 @@ SWEEP_LMIN = 0          # M2L levels >= this are swept at their own pitch, the o
 def configure(c, p, zp, lbw=None, sweep_lmin=None):
     """Mesh side c, order p, zp leaf cells per PE (power of two, zp | c);
     lbw: log2 of the block width (pe_map.block_shape; default square-ish);
-    sweep_lmin: lowest M2L level swept at its own pitch (default and the only value the
-    device accepts since D32: max(2, H - log2 zp); the levels below are compacted)."""
+    sweep_lmin: lowest M2L level swept at its own pitch (default max(2, H - log2 zp), D32; up to
+    H - log2 zp + 1, D43: the level whose boxes are exactly ZP tall compacted too); the levels below
+    are compacted."""
     global ZP, MAP, PES, SWEEP_LMIN
     S.configure(c, p)
     assert zp & (zp - 1) == 0 and 1 <= zp <= c
@@ -64,10 +65,15 @@ def shifted(pi):
     return S.is_shift(pi)
 
 
+def compact_level(lv):
+    """An M2L level below sweep_lmin: boxes taller than ZP (D32), or exactly ZP tall (D43)."""
+    return lv < SWEEP_LMIN
+
+
 def compacted(pi):
-    """A coarse M2L level (boxes taller than ZP): gather, compact sweep, scatter (D32)."""
+    """A coarse M2L level (compact_level): gather, compact sweep, scatter (D32)."""
     name, lv = S.PASSES[pi]
-    return name.startswith("M2L") and height(lv) > ZP
+    return name.startswith("M2L") and compact_level(lv)
 
 
 def m2_level(lv):
@@ -113,7 +119,7 @@ def sweep_geometry(lv, pc=None):
     """(pieces, pitch x, pitch y) of the swept level lv (P2P: own pieces + 2 ghosts)."""
     if pc is not None:
         return -(-ZP // pc) + (0 if MAP.nk == 1 else 2), MAP.bw, MAP.bh
-    if height(lv) > ZP:                  # compact level: one box per PE, pitch 1
+    if compact_level(lv):                # compact level: one box per PE, pitch 1
         return 3, MAP.bw, MAP.bh
     n = max(1, ZP >> (S.TREE_H - lv))
     s = S.stride(lv)
@@ -165,7 +171,7 @@ def sweep_walk(lv, rp=2):
 def sweep_sel(fx, fy, lv):
     """Per PE: the displacement in boxes taken at a merged stop, x and y (pe.csl sw_selx,
     sw_sely): 3 for an odd box coordinate, -3 for an even one (a compact level: the column)."""
-    sh = 0 if height(lv) > ZP else S.TREE_H - lv
+    sh = 0 if compact_level(lv) else S.TREE_H - lv
     bx, by = (fx >> MAP.lbw) >> sh, (fy >> MAP.lbh) >> sh
     return np.where(bx & 1, 3, -3), np.where(by & 1, 3, -3)
 
@@ -173,7 +179,7 @@ def sweep_sel(fx, fy, lv):
 def sweep_origin_ok(ox, oy, lv):
     """Per PE (arrays or scalars) of origin (ox, oy) a holder: pe.csl sw_origin_ok
     at level lv (a compact level: the origin on the compact grid)."""
-    if height(lv) > ZP:
+    if compact_level(lv):
         nb = 1 << lv
         ox_, oy_ = np.clip(ox, 0, MAP.width - 1), np.clip(oy, 0, MAP.height - 1)
         return (ox >= 0) & (ox < MAP.width) & (oy >= 0) & (oy < MAP.height) \
@@ -206,7 +212,7 @@ def sweep_z_ops(lv, pc=None):
     if pc is not None:
         return [("z", True, 1, False, MAP.nk), ("z", False, 1, False, MAP.nk)]
     one = (ZP >> (S.TREE_H - lv)) <= 1
-    nk = 1 << lv if height(lv) > ZP else MAP.nk
+    nk = 1 << lv if compact_level(lv) else MAP.nk
     return [("z", up, j, one, nk) for up in (True, False) for j in (range(1, 4) if one else (1,))]
 
 
@@ -289,7 +295,7 @@ def sweep_expected(pi, max_bodies_pe=None):
         exp[:, :, 1] += do_tx & (d < 2)
         exp[:, :, 2] += do_tx & (d >= 2)
         exp[:, :, 3] += do_rx
-    if pc is None and height(lv) > ZP:
+    if pc is None and compact_level(lv):
         # a compact level: the gather and the scatter around the sweep ([0]: shifts ended)
         for sc in (False, True):
             exp += _shift_counts(fx, fy, coarse_shifts(pi, sc))[:, :, :4]
@@ -370,7 +376,8 @@ def coarse_shifts(pi, scatter):
     def at(v, done, j, step, unit):
         u = v + done * step
         return ((u % unit) == 0) & (u // unit >= j) & (u // unit < nb)
-    phases = (("x", "y", "z") if not scatter else ("z", "y", "x"))
+    phases = ("x", "y", "z")[:3 if mc > 1 else 2]          # no z phase for boxes ZP tall (D43)
+    phases = phases if not scatter else phases[::-1]
     out = []
     for ph in phases:
         js = range(1, nb) if not scatter else range(nb - 1, 0, -1)

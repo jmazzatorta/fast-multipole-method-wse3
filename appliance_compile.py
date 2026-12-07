@@ -79,8 +79,9 @@ def main():
                              "(default C: one PE per column)")
     parser.add_argument("--sweep-lmin", type=int, default=None,
                         help="lowest M2L level swept at its own pitch; the levels below are "
-                             "compacted (D32). Only max(2, H - log2 ZP) is valid (pe.csl "
-                             "comptime); default: that value")
+                             "compacted (D32). max(2, H - log2 ZP), or H - log2 ZP + 1 to "
+                             "compact the level of boxes ZP tall too (D43; pe.csl comptime); "
+                             "default: the first")
     parser.add_argument("--label", required=True,
                         help="Config label (e.g. C16_MB8). Output -> ./compiled/<label>/.")
     parser.add_argument("--aliases", default="")
@@ -134,6 +135,9 @@ def main():
     import fmm_tables
     import zmp_tables
     zmp_tables.configure(C, args.P, zp, args.block_lbw, args.sweep_lmin)
+    hl = C.bit_length() - 1 - (zp.bit_length() - 1)
+    assert zmp_tables.SWEEP_LMIN in (max(2, hl), hl + 1 if hl + 1 > 2 else -1), \
+        f"--sweep-lmin {zmp_tables.SWEEP_LMIN}: the device accepts {max(2, hl)} or {hl + 1} (D43, if > 2)"
     fmm_tables.set_order(args.P)
     tsz = fmm_tables.table_sizes()
     for op in ("m2m", "l2l"):

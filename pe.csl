@@ -61,7 +61,8 @@ param blk_lbh : u16;
 param parity : u16;
 param parity_y : u16;
 // sweep_lmin: M2L levels L >= sweep_lmin are swept at their own pitch (SWEEP), the ones
-// below (boxes taller than ZP) compacted (SHIFT, D32); max(2, H - LZP), comptime.
+// below compacted (SHIFT): boxes taller than ZP (D32), and with H - LZP + 1 also the level
+// of boxes exactly ZP tall (D43); max(2, H - LZP) or H - LZP + 1, comptime.
 param sweep_lmin : u16;
 
 // --- MODULES ---
@@ -358,8 +359,9 @@ fn abs_i16(v: i16) i16 { return if (v < 0) -v else v; }
 //            of level c-1 boxes do the z-local M2M c-1 -> c-2.
 //   M2L L, L = H..2 (passes H-2 .. 2H-4): a sweep (SWEEP below): the
 //            multipoles walk the 7 x 7 window and each target box takes every
-//            pair of its interaction list; the levels with boxes taller than ZP
-//            are gathered onto a compact grid first and scattered back (SHIFT);
+//            pair of its interaction list; the levels below sweep_lmin (boxes
+//            taller than ZP, D32, or ZP tall, D43) are gathered onto a compact
+//            grid first and scattered back (SHIFT);
 //            on an M2 level (m2_level, D40) four columns share the work of each
 //            holder: broadcast, sweep, reduce (SHIFT).
 //   L2L p->p+1, p = 2..H-1 (passes 2H-3 .. 3H-6): a shift pass: the l of a
@@ -599,7 +601,7 @@ task lane_s_tx_task() void { on_tx(3); }
 // dz give 2 (t mod 2) + (|dz| mod 2) = its id sw_m2id = (pe_x mod 2) + 2 (pe_y mod 2) (the pairs
 // that share a W stay on one PE). Every helper computes at every stop: the walk is lockstep, a
 // stop costs its slowest PE. The reduce adds the partial locals into the holder.
-// Compact mode (sw_cnb > 0, D32: a level with boxes taller than ZP, after its gather):
+// Compact mode (sw_cnb > 0, D32 / D43: a level below sweep_lmin, after its gather):
 // box (i, j, k) is on column (i, j), chunk k, i, j, k < nb = sw_cnb: n = 1, pitch one
 // column, a holder is a PE whose column and chunk are on that grid (the origin PE's
 // chunk: mid-edge a buffer crosses PEs of other chunks), the z stage stays within
@@ -669,7 +671,7 @@ var sz_up : u16 = 0;            // 1: the next z hop is an up hop
 var sz_j : u16 = 0;             // the next z hop's number, from 1
 var sz_jmax : u16 = 0;          // z hops per direction
 // Fifth ghost slot, only with a swept level at n = 1.
-var sw_ghost5 = @zeros([if (sweep_lmin + cons.LZP == cons.TREE_H) cons.C_BUF_SIZE else 1]f32);
+var sw_ghost5 = @zeros([if (sweep_lmin + cons.LZP == cons.TREE_H or sweep_lmin > 2) cons.C_BUF_SIZE else 1]f32);
 var dir_out_up : u16 = 0;       // direction of travel, chunk k to k+1 (init_position)
 var dir_in_up : u16 = 0;        // chunk k-1 to k
 var dir_out_dn : u16 = 0;       // chunk k to k-1
@@ -1286,7 +1288,8 @@ fn m2l_dz(i: u16) i16 {
 // then scatter, in one pass.
 //   gather x: nb - 1 shifts west of s - 1 columns, shift j moving the boxes with index
 //      i >= j (box i stops on column i); then y the same, north; then z down the snake,
-//      shifts of mc - 1 chunks. Each shift ends with a copy into the level-L m slot.
+//      shifts of mc - 1 chunks, no z phase when mc = 1 (D43: boxes exactly ZP tall).
+//      Each shift ends with a copy into the level-L m slot.
 //   The box (i, j, k) is then on column (i, j), chunk k: the sweep runs on that grid.
 //   scatter: the gather in reverse (z up, y south, x east; j from nb - 1 down to 1), a
 //      copy of the level-L l slot at the end of each shift.
@@ -1351,7 +1354,10 @@ fn sf_phase_kind(i: u16) u16 {
     if (sf_mode == SF_BCAST) return if (i == 0) SF_PH_X else SF_PH_Y;
     if (sf_mode == SF_REDUCE) return if (i == 0) SF_PH_Y else SF_PH_X;
     if (sf_mode == SF_GATHER) return if (i == 0) SF_PH_X else (if (i == 1) SF_PH_Y else SF_PH_Z);
-    if (sf_mode == SF_SCATTER) return if (i == 0) SF_PH_Z else (if (i == 1) SF_PH_Y else SF_PH_X);
+    if (sf_mode == SF_SCATTER) {
+        const j : u16 = i + 3 - sf_nph;         // without a z phase: y, x
+        return if (j == 0) SF_PH_Z else (if (j == 1) SF_PH_Y else SF_PH_X);
+    }
     const has_z : u16 = sf_nph - 2;
     if (cur_kind == KIND_M2M) {
         if (i < has_z) return SF_PH_Z;
@@ -1430,7 +1436,7 @@ fn sf_coarse_begin(mode: u16) void {
     sf_lgm = sf_lgs - cons.LZP;
     sf_s = @as(u16, 1) << sf_lgs;
     sf_mc = @as(u16, 1) << sf_lgm;
-    sf_nph = 3;
+    sf_nph = if (sf_mc > 1) 3 else 2;       // boxes ZP tall: no z phase (D43)
     sf_npc = (@as(u16, 1) << pass_dlevel) - 1;
     sf_ph = 0;
     sf_phase_begin();
@@ -2237,8 +2243,10 @@ var ptr_tsc_log : [*]u32 = &tsc_log;
 // COMPTIME
 // ===========================================================================
 comptime {
-    // D32: every M2L level is a sweep, the coarse ones (boxes taller than ZP) compacted
-    @comptime_assert(sweep_lmin == (if (cons.TREE_H > cons.LZP + 2) cons.TREE_H - cons.LZP else 2));
+    // D32: every M2L level is a sweep, the coarse ones (boxes taller than ZP) compacted; D43: also
+    // the level of boxes exactly ZP tall (its nb = C / ZP boxes per side are the SW_NK chunks)
+    @comptime_assert(sweep_lmin == (if (cons.TREE_H > cons.LZP + 2) cons.TREE_H - cons.LZP else 2)
+        or (sweep_lmin == cons.TREE_H - cons.LZP + 1 and sweep_lmin > 2));
     @comptime_assert(3 * max_bodies_pe <= kernels.M2L_W_LEN and 4 * max_bodies_pe <= kernels.M2L_W_LEN);   // P2P work arrays
     @comptime_assert(max_bodies_pe <= kernels.M2L_L_LEN);
     @comptime_assert(P2P_CELLS >= 1);   // max_bodies_pe too large for one cell
