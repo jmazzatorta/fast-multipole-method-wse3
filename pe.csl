@@ -243,9 +243,75 @@ fn m2l_pair(level: u16, dxp: i16, dyp: i16, mxy: i16, src_z: u16, tzb: u16, tn: 
 
     const l_target = l_level_ptr(level);
     m2l_w(level, dxp, dyp, dz);
-    kernels.m2l_apply(src_exp, @ptrcast([*]f32, &l_target.*[tn * cons.C_BUF_SIZE]));
-    if (cons.E2 and level == 2) kernels.m2l_apply_hi(src_exp, l2_hi_ptr(tn));
+    @fmuls(k6_src_dsd, @set_dsd_base_addr(k6_src_dsd, src_exp), k6_sm_dsd);
+    kernels.m2l_apply(&k6_src, @ptrcast([*]f32, &l_target.*[tn * cons.C_BUF_SIZE]));
+    if (cons.E2 and level == 2) kernels.m2l_apply_hi(&k6_src, l2_hi_ptr(tn));
     return true;
+}
+
+// K6 (D42, step A): the M2L in box units with a power-of-2 mass scale per level, the form an fp16 apply needs.
+// W' = W bs^(l+1) (m2l_w from the integer box offsets, the same W at every level), M'_n = M_n / (bs^n Ms) per pair
+// (k6_src), and the level-L locals multiplied by Ms / bs^(j+1) per degree j once the pass is complete
+// (k6_rescale; E2's degree-(P + 1) row by Ms / bs^(P+2)). bs is the box side at the level, Ms = 2^e with
+// 2^(e + 12) the least power of 2 >= 8^(H-L) MB 2 (cells per box, bodies per cell, a mass <= 2): |M'_n| <= the box
+// mass / Ms <= 2^12 in box units. Every factor is a power of 2: the forces are those of the physical units bitwise.
+var k6_sm = @zeros([cons.C_BUF_SIZE]f32);       // source factor of each float: 1 / (bs^n Ms)
+var k6_sl = @zeros([cons.C_BUF_SIZE]f32);       // local factor of each float: Ms / bs^(j+1)
+var k6_src = @zeros([cons.C_BUF_SIZE]f32);      // the scaled source of the current pair
+var k6_hi : f32 = 0.0;                          // E2: Ms / bs^(P+2)
+const k6_sm_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{cons.C_BUF_SIZE} -> k6_sm[ix] });
+const k6_sl_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{cons.C_BUF_SIZE} -> k6_sl[ix] });
+const k6_src_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |ix|{cons.C_BUF_SIZE} -> k6_src[ix] });
+
+// The factors of an M2L pass at `level` (pass_prepare).
+fn k6_setup(level: u16) void {
+    const ibs : f32 = 1.0 / cons.box_size_at_level(level);
+    var q : f32 = 2.0 * @as(f32, max_bodies_pe);
+    var up : u16 = level;
+    while (up < cons.TREE_H) {
+        q = q * 8.0;
+        up += 1;
+    }
+    var ms : f32 = 1.0 / 4096.0;
+    var top : f32 = 1.0;
+    while (top < q) {
+        top = top * 2.0;
+        ms = ms * 2.0;
+    }
+    var fs : f32 = 1.0 / ms;                    // 1 / (bs^l Ms), l = 0
+    var fl : f32 = ms * ibs;                    // Ms / bs^(l+1), l = 0
+    for (@range(u16, order_p + 1)) |l| {
+        // degree l: every float of rows m = 0 .. l at column l (layout m outer, l = m .. P, re / im)
+        var b : u16 = 0;
+        for (@range(u16, order_p + 1)) |m| {
+            if (m <= l) {
+                const i : u16 = b + 2 * (l - m);
+                k6_sm[i] = fs;
+                k6_sm[i + 1] = fs;
+                k6_sl[i] = fl;
+                k6_sl[i + 1] = fl;
+            }
+            b += 2 * (order_p + 1 - m);
+        }
+        fs = fs * ibs;
+        fl = fl * ibs;
+    }
+    k6_hi = fl;                                 // Ms / bs^(P+2)
+}
+
+// The level-L locals of this PE, once every pair of the pass is in (pass_complete): back to physical units.
+fn k6_rescale(level: u16) void {
+    const l = l_level_ptr(level);
+    for (@range(u16, level_nodes(level))) |n| {
+        const d = @set_dsd_base_addr(k6_src_dsd, @ptrcast([*]f32, &l.*[n * cons.C_BUF_SIZE]));
+        @fmuls(d, d, k6_sl_dsd);
+    }
+    if (cons.E2 and level == 2) {
+        for (@range(u16, cons.NODES2)) |n| {
+            const h = @set_dsd_length(@set_dsd_base_addr(k6_src_dsd, l2_hi_ptr(n)), cons.HI_SIZE);
+            @fmuls(h, h, k6_hi);
+        }
+    }
 }
 
 // The W held in kernels.m2l_wr/wi: valid for (level, dx, dy, dz) while m2l_w_ok. Reset by
@@ -267,8 +333,7 @@ fn m2l_w(level: u16, dxp: i16, dyp: i16, dz: i16) void {
         }
     }
     var dist_x : f32 = 0.0; var dist_y : f32 = 0.0; var dist_z : f32 = 0.0;
-    geom.get_physical_distances(dxp, dyp, dz, cons.box_size_at_level(level),
-                                &dist_x, &dist_y, &dist_z);
+    geom.get_physical_distances(dxp, dyp, dz, 1.0, &dist_x, &dist_y, &dist_z);   // box units (K6)
     kernels.m2l_prepare(-dist_x, dist_y, -dist_z, level == 2);
     m2l_w_ok = 1;
     m2l_w_level = level;
@@ -393,6 +458,7 @@ fn pass_prepare(pass: u16) void {
     m2l_w_ok = 0;
     pass_active = 1;
     err0 = xp.xp_lane_tx_errors();
+    if (cur_kind == KIND_M2L) k6_setup(pass_dlevel);
     if (cur_kind == KIND_M2L and m2_level(pass_dlevel)) {
         sf_m2_begin(SF_BCAST);                  // M2 level: broadcast, sweep, reduce
     } else if (pass_is_sweep(pass)) {
@@ -423,7 +489,9 @@ fn pass_complete() void {
     // Completion action of the pass (local, all its data is in).
     const p = cur_pass;
     const lv = pass_dlevel;
-    if (cur_kind == KIND_M2M) {
+    if (cur_kind == KIND_M2L) {
+        k6_rescale(lv);
+    } else if (cur_kind == KIND_M2M) {
         // level-lv boxes complete at their owners: z-local lv -> lv-1
         // partials, down to level 2 (the last M2M pass, lv = 2, has no action)
         if (lv > 2 and geom.pe_is_plane_node(pe_x, pe_y, lv) and level_held(lv)) m2m_z_local(lv);
