@@ -17,6 +17,8 @@ message table (the D17 tables this module generated before are in the history of
   M2L levels >= sweep_lmin and P2P: sweeps (sweep_walk, sweep_expected);
   M2L levels below it (boxes taller than ZP): compacted, gather + sweep + scatter
       (coarse_shifts; counted in sweep_expected);
+  M2 levels (m2_level, D40): broadcast + sweep on the 2 x 2 helper columns + reduce
+      (m2_shifts; counted in sweep_expected);
   M2M and L2L: masked shifts (shift_phases, shift_expected).
 
     python3 zmp_tables.py [MB] [C] [P] [ZP]     the expected counters per pass, totals
@@ -66,6 +68,17 @@ def compacted(pi):
     """A coarse M2L level (boxes taller than ZP): gather, compact sweep, scatter (D32)."""
     name, lv = S.PASSES[pi]
     return name.startswith("M2L") and height(lv) > ZP
+
+
+def m2_level(lv):
+    """pe.csl m2_level (D40): a swept M2L level with at least 2 boxes per chunk, boxes at least
+    2 columns wide, level 3 or above: the 2 x 2 corner columns of each holder's square share it."""
+    return 3 <= lv < S.TREE_H and lv >= SWEEP_LMIN and S.TREE_H - lv < MAP.lzp
+
+
+def m2_helper(tz, dz):
+    """pe.csl sw_consume on an M2 level: the helper id taking pair (target z, dz)."""
+    return ((tz & 1) << 1) | (abs(dz) & 1)
 
 
 def height(level):
@@ -166,8 +179,9 @@ def sweep_origin_ok(ox, oy, lv):
         return (ox >= 0) & (ox < MAP.width) & (oy >= 0) & (oy < MAP.height) \
             & ((ox_ >> MAP.lbw) < nb) & ((oy_ >> MAP.lbh) < nb) & (_chunk(ox_, oy_) < nb)
     m = S.stride(lv) - 1
+    lim = 2 if m2_level(lv) else 1         # an M2 level: the 2 x 2 helper columns hold copies
     return (ox >= 0) & (ox < MAP.width) & (oy >= 0) & (oy < MAP.height) \
-        & (((ox >> MAP.lbw) & m) == 0) & (((oy >> MAP.lbh) & m) == 0)
+        & (((ox >> MAP.lbw) & m) < lim) & (((oy >> MAP.lbh) & m) < lim)
 
 
 def sweep_hop_parts(fx, fy, op, lv):
@@ -279,6 +293,11 @@ def sweep_expected(pi, max_bodies_pe=None):
         # a compact level: the gather and the scatter around the sweep ([0]: shifts ended)
         for sc in (False, True):
             exp += _shift_counts(fx, fy, coarse_shifts(pi, sc))[:, :, :4]
+    if pc is None and m2_level(lv):
+        # an M2 level: the broadcast and the reduce around the sweep
+        n = ZP >> (S.TREE_H - lv)
+        for red in (False, True):
+            exp += _shift_counts(fx, fy, m2_shifts(pi, red), [min(4, n - f) for f in range(0, n, 4)])[:, :, :4]
     return exp
 
 
@@ -370,6 +389,18 @@ def coarse_shifts(pi, scatter):
     return out
 
 
+def m2_shifts(pi, reduce):
+    """[(direction, hops, predicate)] of the broadcast (reduce False: x east, y south, copy) or the
+    reduce (y north, x west, add) of an M2 level, one column each (pe.csl sf_m2_begin, sf_pred)."""
+    _, lv = S.PASSES[pi]
+    m = height(lv) - 1
+    if not reduce:
+        return [(0, MAP.bw, lambda x, y, k: ((x & m) == 0) & ((y & m) == 0)),
+                (3, MAP.bh, lambda x, y, k: ((x & m) < 2) & ((y & m) == 0))]
+    return [(2, MAP.bh, lambda x, y, k: ((x & m) < 2) & ((y & m) == 1)),
+            (1, MAP.bw, lambda x, y, k: ((x & m) == 1) & ((y & m) == 0))]
+
+
 def _shift_counts(fx, fy, shifts, boxes=(1,)):
     """(H, W, 5) counters of a list of shifts, each run once per piece size in boxes."""
     exp = np.zeros(fx.shape + (5,), dtype=np.int64)
@@ -409,8 +440,8 @@ if __name__ == "__main__":
           f"rectangle {MAP.width}x{MAP.height} = {len(PES)} PE  max_bodies_pe={mb}  "
           f"NPASS={S.NPASS}  P2P {S.p2p_cells(mb)} cells/piece")
     print(f"{'pass':7s} {'kind':9s} {'stops/ends':>10s} {'sends-h':>9s} {'sends-v':>9s} {'recv':>9s}")
-    for pi, (name, _) in enumerate(S.PASSES):
-        kind = "shift" if shifted(pi) else "compact" if compacted(pi) else "sweep"
+    for pi, (name, lv) in enumerate(S.PASSES):
+        kind = "shift" if shifted(pi) else "compact" if compacted(pi) else "m2" if m2_level(lv) else "sweep"
         e = shift_expected(pi)[:, :, :4] if shifted(pi) else sweep_expected(pi, mb)
         t = [int(e[:, :, i].sum()) for i in range(4)]
         print(f"{name:7s} {kind:9s} {t[0]:10d} {t[1]:9d} {t[2]:9d} {t[3]:9d}")

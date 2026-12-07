@@ -294,7 +294,9 @@ fn abs_i16(v: i16) i16 { return if (v < 0) -v else v; }
 //   M2L L, L = H..2 (passes H-2 .. 2H-4): a sweep (SWEEP below): the
 //            multipoles walk the 7 x 7 window and each target box takes every
 //            pair of its interaction list; the levels with boxes taller than ZP
-//            are gathered onto a compact grid first and scattered back (SHIFT).
+//            are gathered onto a compact grid first and scattered back (SHIFT);
+//            on an M2 level (m2_level, D40) four columns share the work of each
+//            holder: broadcast, sweep, reduce (SHIFT).
 //   L2L p->p+1, p = 2..H-1 (passes 2H-3 .. 3H-6): a shift pass: the l of a
 //            level-p box reaches every PE holding one of its children, which
 //            COPIES it; then every PE holding level p+1 boxes does the z-local
@@ -367,7 +369,7 @@ fn pass_data_ptr(pass: u16) [*]f32 {
     return @ptrcast([*]f32, &m.*[0]);
 }
 
-// Plain add (M2M) or copy (L2L, scatter) of the n words of a piece into a level buffer,
+// Plain add (M2M, M2 reduce) or copy (L2L, scatter, M2 broadcast) of the n words of a piece into a level buffer,
 // from its first box (sf_end; sf_words).
 fn store_boxes(dst: [*]f32, n: u16, payload: [*]f32, add: bool) void {
     for (@range(u16, n)) |i| {
@@ -391,7 +393,9 @@ fn pass_prepare(pass: u16) void {
     m2l_w_ok = 0;
     pass_active = 1;
     err0 = xp.xp_lane_tx_errors();
-    if (pass_is_sweep(pass)) {
+    if (cur_kind == KIND_M2L and m2_level(pass_dlevel)) {
+        sf_m2_begin(SF_BCAST);                  // M2 level: broadcast, sweep, reduce
+    } else if (pass_is_sweep(pass)) {
         sw_prepare(pass_dlevel);
     } else if (cur_kind == KIND_M2M or cur_kind == KIND_L2L) {
         sf_prepare();
@@ -521,6 +525,12 @@ task lane_s_tx_task() void { on_tx(3); }
 // neighbour exists, and receives iff the origin of what would arrive is a holder. A
 // holder is a PE in the rectangle on a column multiple of s = 2^(H-L) (s <= ZP, so
 // every chunk of such a column holds boxes); a stop is s blocks away.
+// M2 mode (sw_m2 = 1, D40, after its broadcast): every column of the 2 x 2 corner of a holder's
+// s x s square holds a copy of the holder's boxes, so all four are holders (same pitch, same box
+// coordinates, the same pieces at the same stops); each takes the pairs whose target index t and
+// dz give 2 (t mod 2) + (|dz| mod 2) = its id sw_m2id = (pe_x mod 2) + 2 (pe_y mod 2) (the pairs
+// that share a W stay on one PE). Every helper computes at every stop: the walk is lockstep, a
+// stop costs its slowest PE. The reduce adds the partial locals into the holder.
 // Compact mode (sw_cnb > 0, D32: a level with boxes taller than ZP, after its gather):
 // box (i, j, k) is on column (i, j), chunk k, i, j, k < nb = sw_cnb: n = 1, pitch one
 // column, a holder is a PE whose column and chunk are on that grid (the origin PE's
@@ -577,6 +587,8 @@ var sw_tby : u16 = 0;
 var sw_s : u16 = 0;             // columns between holders
 var sw_cnb : u16 = 0;           // compact level (D32): boxes per side, else 0
 var sw_tgt : bool = true;       // this PE holds a target box (false off the compact grid)
+var sw_m2 : u16 = 0;            // 1 on an M2 level (D40), until its reduce
+var sw_m2id : u16 = 0;          // M2 helper id: (pe_x mod 2) + 2 (pe_y mod 2)
 var sw_px : u16 = 0;            // PEs per stop, x and y
 var sw_py : u16 = 0;
 var sw_rp : i16 = 0;            // plain window radius: 2 (M2L, then the merged pair), 1 (P2P)
@@ -637,6 +649,8 @@ fn sw_prepare(level: u16) void {
     sw_s = @as(u16, 1) << sh;
     sw_cnb = 0;
     sw_tgt = true;
+    sw_m2 = if (cur_kind == KIND_M2L and m2_level(level)) 1 else 0;
+    sw_m2id = (pe_x & 1) | ((pe_y & 1) << 1);
     if (level < sweep_lmin) {
         // a coarse level after the gather (SHIFT): box (i, j, k) on column (i, j),
         // chunk k, one box per PE, as a level of boxes ZP cells tall at pitch 1
@@ -697,6 +711,10 @@ fn sw_origin_ok(tx: i16, ty: i16) bool {
             and sf_chunk(ux & (SF_BW - 1), uy & (SF_BH - 1)) < sw_cnb;
     }
     const m : u16 = sw_s - 1;
+    if (sw_m2 == 1) {
+        // M2: the 2 x 2 corner columns of the holder's square
+        return ((@as(u16, ox) >> blk_lbw) & m) < 2 and ((@as(u16, oy) >> blk_lbh) & m) < 2;
+    }
     return ((@as(u16, ox) >> blk_lbw) & m) == 0 and ((@as(u16, oy) >> blk_lbh) & m) == 0;
 }
 
@@ -1076,6 +1094,13 @@ fn sw_run() void {
 }
 
 fn sw_finish() void {
+    if (sw_m2 == 1) {
+        // M2 sweep done: the reduce (SHIFT) adds the helpers' partial locals into the holder
+        sw_m2 = 0;
+        sf_m2_begin(SF_REDUCE);
+        sf_run();
+        return;
+    }
     if (sw_cnb > 0) {
         // compact sweep done: the scatter (SHIFT) takes the l back to the owners
         sw_cnb = 0;
@@ -1124,9 +1149,11 @@ fn sw_consume() void {
         sw_run();
         return;
     }
-    // by dz, then source box: the target is tn = sz + dz - zb (|dz| <= 3 in the list)
+    // by dz, then source box: the target is tn = sz + dz - zb (|dz| <= 3 in the list); on an M2
+    // level only this helper's |dz| parity ((sc_di + 1) / 2 = |dz|) and target parity
     while (sc_di < M2L_DZ_N) {
         const dz : i16 = m2l_dz(sc_di);
+        if (sw_m2 == 1 and (((sc_di + 1) >> 1) & 1) != (sw_m2id & 1)) sc_ci = sw_boxes;
         while (sc_ci < sw_boxes) {
             const ci : u16 = sc_ci;
             sc_ci += 1;
@@ -1134,6 +1161,7 @@ fn sw_consume() void {
             if (sz >= 0 and sz < sw_nb) {
                 const tn : i16 = sz + dz - @as(i16, sw_zb);
                 if (tn >= 0 and tn < @as(i16, sw_n) and
+                    (sw_m2 == 0 or ((@as(u16, tn) & 1) << 1) == (sw_m2id & 2)) and
                     m2l_pair(pass_dlevel, sw_ex, sw_ey, sc_mxy, @as(u16, sz), sw_zb, @as(u16, tn),
                              @ptrcast([*]f32, &held[ci * cons.C_BUF_SIZE]))) {
                     pass_stats[4] += 1;
@@ -1199,10 +1227,21 @@ fn m2l_dz(i: u16) i16 {
 // box lands on a slot still in use, and the scatter frees each slot before the next
 // box arrives. The slots used are level-L slots that hold nothing needed any more.
 //
+// M2 level (m2_level, D40: a swept level with at least 2 boxes per chunk and boxes at least 2
+// columns wide, s = 2^(H-L)): broadcast, the sweep (SWEEP, M2 mode), reduce, in one pass, on the
+// 2 x 2 columns (u, v) = (pe_x mod s, pe_y mod s) < 2 of each holder's square, every chunk:
+//   broadcast x: from (0, 0) east one column, copy into the level-L m slot; y: from v = 0,
+//      u < 2 south one column, copy. The helpers (not (0, 0)) zero their level-L l first.
+//   reduce y: from v = 1 north one column, add into the level-L l slot; x: from (1, 0) west one
+//      column, add. The holder ends with the sum of the four partial locals.
+// The slots of the helpers are level-L staging slots: their m is free after the last M2M, their l
+// is overwritten by the L2L copy (L -> L+1) before anything reads it. A chunk with more than
+// K_CUBES boxes moves them in pieces, as an M2M.
+//
 // pass_stats in a shift pass: [0] shifts ended here [1] horizontal sends [2] vertical
 // sends [3] receives [4] boxes added or copied [5] 0 [6] done [7] protocol errors. A
-// coarse M2L pass adds its gather and scatter counts to the sweep's [0] .. [3]; [4]
-// stays the sweep's pairs.
+// coarse M2L pass adds its gather and scatter counts to the sweep's [0] .. [3], an M2 level its
+// broadcast and reduce counts; [4] stays the sweep's pairs.
 // Host counts: zmp_tables.shift_expected (a coarse M2L: sweep_expected with
 // coarse_shifts). Offline mirrors (same names): tools/model/shift_mirror.py, and
 // tools/model/sweep_device_mirror.py for the compact sweep.
@@ -1215,11 +1254,13 @@ const SF_PH_Y : u16 = 2;
 const SF_PAIR : u16 = 0;        // sf_mode: M2M / L2L
 const SF_GATHER : u16 = 1;
 const SF_SCATTER : u16 = 2;
+const SF_BCAST : u16 = 3;       // M2 (D40)
+const SF_REDUCE : u16 = 4;
 const SF_BW : u16 = @as(u16, 1) << blk_lbw;
 const SF_BH : u16 = @as(u16, 1) << blk_lbh;
 
 var sf_on : u16 = 0;            // 1 while shifts run (sw_on is 1 too)
-var sf_mode : u16 = 0;          // SF_PAIR, SF_GATHER, SF_SCATTER
+var sf_mode : u16 = 0;          // SF_PAIR, SF_GATHER, SF_SCATTER, SF_BCAST, SF_REDUCE
 var sf_lgs : u16 = 0;           // coarse: log2 s, log2 mc
 var sf_lgm : u16 = 0;
 var sf_lv : u16 = 0;            // level of the moved slot (q for M2M, p for L2L)
@@ -1237,6 +1278,8 @@ var sf_rx_last : bool = false;  // this PE received the hop just done
 
 // The phase kind of phase i of the pass: M2M z?, x, y; L2L y, x, z?.
 fn sf_phase_kind(i: u16) u16 {
+    if (sf_mode == SF_BCAST) return if (i == 0) SF_PH_X else SF_PH_Y;
+    if (sf_mode == SF_REDUCE) return if (i == 0) SF_PH_Y else SF_PH_X;
     if (sf_mode == SF_GATHER) return if (i == 0) SF_PH_X else (if (i == 1) SF_PH_Y else SF_PH_Z);
     if (sf_mode == SF_SCATTER) return if (i == 0) SF_PH_Z else (if (i == 1) SF_PH_Y else SF_PH_X);
     const has_z : u16 = sf_nph - 2;
@@ -1252,6 +1295,18 @@ fn sf_phase_begin() void {
     sf_kind = sf_phase_kind(sf_ph);
     sf_pc = 0;
     sf_h = 0;
+    if (sf_mode >= SF_BCAST) {
+        // M2: one column, east / south (broadcast) or north / west (reduce)
+        const b : bool = sf_mode == SF_BCAST;
+        if (sf_kind == SF_PH_X) {
+            sf_dir = if (b) DIR_E else DIR_W;
+            sf_hops = SF_BW;
+        } else {
+            sf_dir = if (b) DIR_S else DIR_N;
+            sf_hops = SF_BH;
+        }
+        return;
+    }
     if (sf_mode != SF_PAIR) {
         const g : bool = sf_mode == SF_GATHER;
         if (sf_kind == SF_PH_Z) {
@@ -1316,6 +1371,34 @@ fn sf_coarse_begin(mode: u16) void {
     sw_on = 1;
 }
 
+// An M2 level (D40): the broadcast (called by pass_prepare) or the reduce (by sw_finish).
+fn sf_m2_begin(mode: u16) void {
+    sf_mode = mode;
+    sf_lv = pass_dlevel;
+    sf_s = @as(u16, 1) << (cons.TREE_H - pass_dlevel);
+    sf_nph = 2;
+    sf_npc = (level_nodes(sf_lv) + cons.K_CUBES - 1) / cons.K_CUBES;
+    sf_ph = 0;
+    sf_phase_begin();
+    const m1 : u16 = sf_s - 1;
+    if (mode == SF_BCAST and (pe_x & m1) < 2 and (pe_y & m1) < 2 and ((pe_x | pe_y) & m1) != 0) {
+        // a helper: its partial locals start from zero
+        const l : [*]f32 = @ptrcast([*]f32, l_level_ptr(sf_lv));
+        for (@range(u16, level_nodes(sf_lv) * cons.C_BUF_SIZE)) |i| { l[i] = 0.0; }
+    }
+    p_r = xp.xp_slot(DIR_E);
+    p_t = xp.xp_slot(DIR_N);
+    sw_pend = 0;
+    sf_on = 1;
+    sw_on = 1;
+}
+
+// An M2 level (D40): swept, at least 2 boxes per chunk (a box at most ZP / 2 cells tall), at least
+// 2 columns wide, level 3 or above (a level-2 l carries the E2 hi rows).
+fn m2_level(level: u16) bool {
+    return level >= 3 and level >= sweep_lmin and level < cons.TREE_H and cons.TREE_H - level < cons.LZP;
+}
+
 // Coarse: does v hold a box i >= j that has made `done` shifts of `step` back from its
 // origin i 2^lg?
 fn sf_at(v: u16, done: u16, j: u16, step: u16, lg: u16) bool {
@@ -1340,6 +1423,17 @@ fn sf_pred(ox: u16, oy: u16, ok: u16) bool {
     const s : u16 = sf_s;
     const m1 : u16 = s - 1;
     const m2 : u16 = 2 * s - 1;
+    if (sf_mode >= SF_BCAST) {
+        // M2: the 2 x 2 corner columns (u, v) of the s x s square, every chunk
+        const u : u16 = ox & m1;
+        const v : u16 = oy & m1;
+        if (sf_mode == SF_BCAST) {
+            if (sf_kind == SF_PH_X) return u == 0 and v == 0;
+            return u < 2 and v == 0;
+        }
+        if (sf_kind == SF_PH_Y) return u < 2 and v == 1;
+        return u == 1 and v == 0;
+    }
     if (sf_mode != SF_PAIR) {
         // shift j of the phase; done: shifts its boxes have made before it
         const nb : u16 = @as(u16, 1) << sf_lv;
@@ -1400,13 +1494,14 @@ fn sf_slot() [*]f32 {
         const l = l_level_ptr(sf_lv);
         return @ptrcast([*]f32, &l.*[0]);
     }
-    const b : [*]f32 = pass_data_ptr(cur_pass);
+    var b : [*]f32 = pass_data_ptr(cur_pass);
+    if (sf_mode == SF_REDUCE) b = @ptrcast([*]f32, l_level_ptr(sf_lv));
     if (sf_mode == SF_GATHER) return b;         // one box per PE, the shift index is not a piece
     return @ptrcast([*]f32, &b[sf_pc * cons.K_CUBES * cons.C_BUF_SIZE]);
 }
 
 fn sf_piece_boxes() u16 {
-    if (sf_mode != SF_PAIR) return 1;
+    if (sf_mode == SF_GATHER or sf_mode == SF_SCATTER) return 1;
     const n : u16 = level_nodes(sf_lv) - sf_pc * cons.K_CUBES;
     return if (n > cons.K_CUBES) cons.K_CUBES else n;
 }
@@ -1463,7 +1558,7 @@ fn sf_start_hop() bool {
 fn sf_end() void {
     if (sf_rx_last) {
         pass_stats[0] += 1;
-        store_boxes(sf_slot(), sf_words(), @ptrcast([*]f32, p_r), cur_kind == KIND_M2M);
+        store_boxes(sf_slot(), sf_words(), @ptrcast([*]f32, p_r), cur_kind == KIND_M2M or sf_mode == SF_REDUCE);
         if (sf_mode == SF_PAIR) pass_stats[4] += @as(u32, sf_piece_boxes());
     }
     sf_rx_last = false;
@@ -1485,8 +1580,8 @@ fn sf_run() void {
         }
     }
     sf_on = 0;
-    if (sf_mode == SF_GATHER) {
-        // the boxes are on the compact grid: the sweep of the level
+    if (sf_mode == SF_GATHER or sf_mode == SF_BCAST) {
+        // the boxes are on the compact grid, or on every helper: the sweep of the level
         sw_prepare(pass_dlevel);
         sw_run();
         return;

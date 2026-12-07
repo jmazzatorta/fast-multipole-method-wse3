@@ -277,6 +277,22 @@ def expected_work(C, k, max_bodies_pe):
                     kx, ky = Z.MAP.k_to_kxy(bz)
                     exp[(by << Z.MAP.lbh) | ky, (bx << Z.MAP.lbw) | kx] = \
                         int(pa[bx] * pa[by] * pa[bz] - nn[bx] * nn[by] * nn[bz])
+    elif name.startswith("M2L") and Z.m2_level(lv):
+        # an M2 level (D40): the pairs of (target z, dz) go to helper 2 (z mod 2) + (|dz| mod 2), on
+        # column (bx s + id mod 2, by s + id / 2), the holder's chunk; the list splits by |dz| parity
+        pa, nn = _n_parent_adj(nb), _n_near(nb)
+        st = T.stride(lv)
+        z = np.arange(nb)
+        for (fx, fy), (bx, by, zs) in _held(lv).items():
+            k = int(Z._chunk(np.array(fx), np.array(fy)))
+            for tz in zs:
+                for par in (0, 1):
+                    zz = z[(np.abs(z - tz) & 1) == par]
+                    paz = int((np.abs((zz >> 1) - (tz >> 1)) <= 1).sum())
+                    nnz = int((np.abs(zz - tz) <= 1).sum())
+                    h = Z.m2_helper(tz, par)
+                    hx, hy = Z.pe_of((bx * st + (h & 1), by * st + (h >> 1)), k)
+                    exp[hy, hx] += int(pa[bx] * pa[by] * paz - nn[bx] * nn[by] * nnz)
     elif name.startswith("M2L"):
         pa, nn = _n_parent_adj(nb), _n_near(nb)
         for (fx, fy), (bx, by, zs) in _held(lv).items():
