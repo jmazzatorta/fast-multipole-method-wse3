@@ -181,7 +181,7 @@ var v_buf = @zeros([cons.C_BUF_SIZE + cons.HI_SIZE]f32);
 // RESULTS  (per body in the column: fx, fy, fz, pot)
 // ===========================================================================
 // One block of max_bodies_pe*4 per local cell, same per-cell stride idea as
-// bodies. They live in kernels.m2l_w5 (D37), free after the last M2L: zeroed by
+// bodies. They live in kernels.m2l_w5 (D37; f32 through kernels.m2l_forces, K6), free after the last M2L: zeroed by
 // p2p_init, written by P2P and L2P, read by the host through ptr_forces_col.
 const FORCES_LEN : u16 = cons.ZP * max_bodies_pe * 4;
 export var fmm_done = @zeros([1]u32);
@@ -1923,7 +1923,7 @@ fn p2p_stride4(p: [*]f32, n: u16) mem1d_dsd {
 
 // When pass P2P is prepared. The low halves of the guess stay 0.
 fn p2p_init() void {
-    @fmovs(p2p_work(@ptrcast([*]f32, &kernels.m2l_w5[0]), FORCES_LEN), 0.0);
+    @fmovs(p2p_work(kernels.m2l_forces(), FORCES_LEN), 0.0);
     @fmovs(p2p_work(@ptrcast([*]f32, &kernels.m2l_wr[0]), max_bodies_pe), 0.0);
     @fmovs(p2p_work(@ptrcast([*]f32, &kernels.m2l_wr[2 * max_bodies_pe]), max_bodies_pe), 1.5);
     @mov16(@set_dsd_length(@set_dsd_base_addr(p2p_a1u_dsd, @ptrcast([*]u16, &kernels.m2l_li[0])), max_bodies_pe), P2P_MAGIC_HI);
@@ -1933,7 +1933,7 @@ fn p2p_init() void {
 // of ONE source cell block `src` (layout of bodies_col: count, then x, y, z, q per body).
 // own: the source cell is the target cell, so source si meets itself at target si: r^2 is
 // replaced there, dx = dy = dz = 0 gives no force and q * 1e-15 on the potential.
-// Accumulates into the forces (kernels.m2l_w5).
+// Accumulates into the forces (kernels.m2l_forces).
 fn p2p_accumulate(tn: u16, src: [*]u32, own: bool) void {
     const scount : u16 = @as(u16, src[0]);
     const tblk : u16 = tn * CELL_BLOCK;
@@ -1944,10 +1944,11 @@ fn p2p_accumulate(tn: u16, src: [*]u32, own: bool) void {
     const tx = p2p_stride4(@ptrcast([*]f32, &bodies_col[tblk + 1]), n);
     const ty = p2p_stride4(@ptrcast([*]f32, &bodies_col[tblk + 2]), n);
     const tz = p2p_stride4(@ptrcast([*]f32, &bodies_col[tblk + 3]), n);
-    const fx = p2p_stride4(@ptrcast([*]f32, &kernels.m2l_w5[fo]), n);
-    const fy = p2p_stride4(@ptrcast([*]f32, &kernels.m2l_w5[fo + 1]), n);
-    const fz = p2p_stride4(@ptrcast([*]f32, &kernels.m2l_w5[fo + 2]), n);
-    const fp = p2p_stride4(@ptrcast([*]f32, &kernels.m2l_w5[fo + 3]), n);
+    const forces = kernels.m2l_forces();
+    const fx = p2p_stride4(@ptrcast([*]f32, &forces[fo]), n);
+    const fy = p2p_stride4(@ptrcast([*]f32, &forces[fo + 1]), n);
+    const fz = p2p_stride4(@ptrcast([*]f32, &forces[fo + 2]), n);
+    const fp = p2p_stride4(@ptrcast([*]f32, &forces[fo + 3]), n);
     const dx = p2p_work(@ptrcast([*]f32, &kernels.m2l_wi[0]), n);
     const dy = p2p_work(@ptrcast([*]f32, &kernels.m2l_wi[max_bodies_pe]), n);
     const dz = p2p_work(@ptrcast([*]f32, &kernels.m2l_wi[2 * max_bodies_pe]), n);
@@ -2178,10 +2179,11 @@ fn l2p_step() void {
             var pot : f32 = 0.0; var fx : f32 = 0.0; var fy : f32 = 0.0; var fz : f32 = 0.0;
             kernels.evaluate_l2p(ddx, ddy, ddz, lexp, &pot, &fx, &fy, &fz);
             const fo : u16 = fcell_base + b * 4;
-            kernels.m2l_w5[fo]     += fx;
-            kernels.m2l_w5[fo + 1] += fy;
-            kernels.m2l_w5[fo + 2] += fz;
-            kernels.m2l_w5[fo + 3] += pot;
+            const f = kernels.m2l_forces();
+            f[fo]     += fx;
+            f[fo + 1] += fy;
+            f[fo + 2] += fz;
+            f[fo + 3] += pot;
         }
         n += 1;
     }
@@ -2213,7 +2215,7 @@ export fn run_all() void {
 // HOST POINTERS
 // ===========================================================================
 var ptr_bodies_col : [*]u32 = &bodies_col;
-var ptr_forces_col : [*]f32 = &kernels.m2l_w5;
+var ptr_forces_col : [*]f16 = &kernels.m2l_w5;   // the f32 forces as 16-bit halves (K6: an f16 array)
 var ptr_fmm_done : [*]u32 = &fmm_done;
 
 var ptr_m2m_offsets : [*]u16 = &m2m_offsets;

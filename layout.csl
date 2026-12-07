@@ -105,7 +105,7 @@ layout {
     @export_name("ptr_fmm_done", [*]u32, true);
 
     @export_name("ptr_bodies_col", [*]u32, true);
-    @export_name("ptr_forces_col", [*]f32, true);
+    @export_name("ptr_forces_col", [*]f16, true);   // f32 forces read as halves (K6)
 
     // NOTE: ptr_m_lvl* intermediate-multipole exports removed. They were only
     // used for P2M/M2M host verification and are not read by the runner; keeping

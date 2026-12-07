@@ -25,7 +25,7 @@ END = "// ---- END GENERATED ----"
 P = 4
 # sha256 of the kernels.csl source that terms() mirrors (M2L constants, m2l_init, m2l_terms_loop); a change there
 # means terms() must be checked again before LOOP_SHA is updated.
-LOOP_SHA = "53ea965f5fb59f7ff31776fb818a73cfb63d47eeb9d1f35abf71a2b9536985e4"
+LOOP_SHA = "6bfcaeea0b1586345f46c42348a4da88172876f262c0ba66bec7840926970729"
 
 
 def terms(p):
@@ -103,25 +103,26 @@ def block(p):
     offs = [starts[n] + (k + n) * w for n, k in nk]
     out = [BEGIN,
            f"// P = {p}: the W5 copies (starts {starts}, {total} floats per part) and {len(tt)} terms, "
-           f"{sum(2 + 2 * kn for *_, kn in tt)} @fmacs of {w * w} floats;",
-           "// the (n, k) loop of m2l_terms_loop with every offset and sign fixed (same @fmacs, same order).",
+           f"{sum(2 + 2 * kn for *_, kn in tt)} @fmachs of {w * w} floats;",
+           "// the (n, k) loop of m2l_terms_loop with every offset and sign fixed (same order), K6: fp16 copies and",
+           "// source scalars, f32 accumulation (@fmachs) into the f32 rectangle.",
            f"const M2L_W5_LEN : u16 = if (P == {p}) {total} else 2;",
            "const M2L_W5_LEN_I : i16 = @as(i16, M2L_W5_LEN);",
            f"var m2l_w5_start = [{p + 1}]u16 {{ {', '.join(str(x) for x in starts)} }};",
-           "var m2l_w5 = @zeros([M2L_W5_STORE]f32);       // [real copies | imaginary copies], or the forces",
+           "var m2l_w5 = @zeros([2 * M2L_W5_STORE]f16);   // [real copies | imaginary copies] in fp16 (K6), or the f32 forces",
            "",
            f"fn m2l_terms_w{w}(src: [*]f32) void {{"]
     for off in sorted(set(offs)):
         out.append(f"    const dr{off} = @get_dsd(mem1d_dsd, .{{ .tensor_access = |ix|{{M2L_L5_LEN}} -> m2l_w5[ix + {off}] }});")
         out.append(f"    const di{off} = @get_dsd(mem1d_dsd, .{{ .tensor_access = |ix|{{M2L_L5_LEN}} -> m2l_w5[ix + M2L_W5_LEN_I + {off}] }});")
     for t, ((_, ai, sa, sb, kn), off) in enumerate(zip(tt, offs)):
-        out.append(f"    const ta{t} : f32 = {scalar(sa, ai)};")
-        out.append(f"    @fmacs(m2l_l5r_dsd, m2l_l5r_dsd, dr{off}, ta{t});")
-        out.append(f"    @fmacs(m2l_l5i_dsd, m2l_l5i_dsd, di{off}, ta{t});")
+        out.append(f"    const ta{t} : f16 = @as(f16, {scalar(sa, ai)});")
+        out.append(f"    @fmachs(m2l_l5r_dsd, m2l_l5r_dsd, dr{off}, ta{t});")
+        out.append(f"    @fmachs(m2l_l5i_dsd, m2l_l5i_dsd, di{off}, ta{t});")
         if kn:
-            out.append(f"    const tb{t} : f32 = {scalar(sb, ai + 1)};")
-            out.append(f"    @fmacs(m2l_l5r_dsd, m2l_l5r_dsd, di{off}, -tb{t});")
-            out.append(f"    @fmacs(m2l_l5i_dsd, m2l_l5i_dsd, dr{off}, tb{t});")
+            out.append(f"    const tb{t} : f16 = @as(f16, {scalar(sb, ai + 1)});")
+            out.append(f"    @fmachs(m2l_l5r_dsd, m2l_l5r_dsd, di{off}, -tb{t});")
+            out.append(f"    @fmachs(m2l_l5i_dsd, m2l_l5i_dsd, dr{off}, tb{t});")
     out += ["}", END]
     return "\n".join(out)
 

@@ -88,12 +88,12 @@ def _h2d(runner, sym, band, rect, n, data_type):
                           nonblock=False, order=MemcpyOrder.ROW_MAJOR)
         print(f"done in {time.time() - t0:.1f} s", flush=True)
 
-def _d2h(runner, sym, rect, n, dtype):
+def _d2h(runner, sym, rect, n, dtype, data_type=MemcpyDataType.MEMCPY_32BIT):
     out = np.zeros((rect[1], rect[0], n), dtype=dtype)
     for y0, h in _row_bands(rect, n):
         part = np.zeros(h * rect[0] * n, dtype=dtype)
         runner.memcpy_d2h(part, sym, 0, y0, rect[0], h, n,
-                          streaming=False, data_type=MemcpyDataType.MEMCPY_32BIT,
+                          streaming=False, data_type=data_type,
                           nonblock=False, order=MemcpyOrder.ROW_MAJOR)
         out[y0:y0 + h] = part.reshape(h, rect[0], n)
     return out
@@ -115,6 +115,12 @@ def d2h_per_pe_u32(runner, sym, rect, words_per_pe):
 
 def d2h_per_pe_f32(runner, sym, rect, words_per_pe):
     return _d2h(runner, sym, rect, words_per_pe, np.float32)
+
+def d2h_per_pe_f32_halves(runner, sym, rect, words_per_pe):
+    """f32 words behind an f16 symbol (K6: the forces in the fp16 W5 storage): 2 halves per word, read as
+    MEMCPY_16BIT (one u32 per half, zero-extended), low half first."""
+    h = _d2h(runner, sym, rect, 2 * words_per_pe, np.uint32, MemcpyDataType.MEMCPY_16BIT) & 0xFFFF
+    return (h[..., 0::2] | (h[..., 1::2] << 16)).astype(np.uint32).view(np.float32)
 
 
 # ===========================================================================
@@ -924,8 +930,8 @@ def main():
             # pull forces
             print("      pulling forces (d2h forces_col)...", flush=True)
             tf = time.time()
-            forces_3d = d2h_per_pe_f32(runner, sym["forces_col"],
-                                       rect, zp * max_bodies_pe * FLOATS_PER_BODY)
+            forces_3d = d2h_per_pe_f32_halves(runner, sym["forces_col"],
+                                              rect, zp * max_bodies_pe * FLOATS_PER_BODY)
             print(f"      forces d2h {time.time()-tf:.3f} s", flush=True)
     except Exception as e:
         err = repr(e)
