@@ -37,19 +37,25 @@ PES = []                # every PE, fabric (fx, fy), row-major
 SWEEP_LMIN = 0          # M2L levels >= this are swept at their own pitch, the others compacted
 
 
+def default_sweep_lmin(h, lzp):
+    """D43 where the level of boxes ZP tall exists (>= 2) and ZP >= 2 (measured on ZP 8 and 2); else D32."""
+    return h - lzp + 1 if h - lzp >= 2 and lzp >= 1 else max(2, h - lzp)
+
+
 def configure(c, p, zp, lbw=None, sweep_lmin=None):
     """Mesh side c, order p, zp leaf cells per PE (power of two, zp | c);
     lbw: log2 of the block width (pe_map.block_shape; default square-ish);
-    sweep_lmin: lowest M2L level swept at its own pitch (default max(2, H - log2 zp), D32; up to
-    H - log2 zp + 1, D43: the level whose boxes are exactly ZP tall compacted too); the levels below
-    are compacted."""
+    sweep_lmin: lowest M2L level swept at its own pitch; the levels below are compacted. Default
+    (D43, Jacopo 08/12): H - log2 zp + 1, the level whose boxes are exactly ZP tall compacted too,
+    when that level is >= 2 and zp >= 2; otherwise max(2, H - log2 zp) (D32), which stays valid
+    when passed explicitly."""
     global ZP, MAP, PES, SWEEP_LMIN
     S.configure(c, p)
     assert zp & (zp - 1) == 0 and 1 <= zp <= c
     ZP = zp
     MAP = PeMap(c, c, c, zp, lbw)
     PES = [(fx, fy) for fy in range(MAP.height) for fx in range(MAP.width)]
-    SWEEP_LMIN = max(2, S.TREE_H - MAP.lzp) if sweep_lmin is None else sweep_lmin
+    SWEEP_LMIN = default_sweep_lmin(S.TREE_H, MAP.lzp) if sweep_lmin is None else sweep_lmin
     # Every chunk of a holder column holds boxes on a swept level (pe.csl comptime).
     assert 2 <= SWEEP_LMIN <= S.TREE_H + 1 and SWEEP_LMIN + MAP.lzp >= S.TREE_H, \
         f"sweep_lmin {SWEEP_LMIN}: a swept level needs at least 1 box per PE"

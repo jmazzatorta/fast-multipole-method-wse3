@@ -79,9 +79,9 @@ def main():
                              "(default C: one PE per column)")
     parser.add_argument("--sweep-lmin", type=int, default=None,
                         help="lowest M2L level swept at its own pitch; the levels below are "
-                             "compacted (D32). max(2, H - log2 ZP), or H - log2 ZP + 1 to "
+                             "compacted. max(2, H - log2 ZP) (D32), or H - log2 ZP + 1 to "
                              "compact the level of boxes ZP tall too (D43; pe.csl comptime); "
-                             "default: the first")
+                             "default: zmp_tables.default_sweep_lmin (D43 where it applies)")
     parser.add_argument("--label", required=True,
                         help="Config label (e.g. C16_MB8). Output -> ./compiled/<label>/.")
     parser.add_argument("--aliases", default="")

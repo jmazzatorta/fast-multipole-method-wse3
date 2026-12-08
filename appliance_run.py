@@ -88,7 +88,8 @@ def _h2d(runner, sym, band, rect, n, data_type):
                           nonblock=False, order=MemcpyOrder.ROW_MAJOR)
         print(f"done in {time.time() - t0:.1f} s", flush=True)
 
-def _d2h(runner, sym, rect, n, dtype, data_type=MemcpyDataType.MEMCPY_32BIT):
+def _d2h(runner, sym, rect, n, dtype, data_type=None):
+    data_type = MemcpyDataType.MEMCPY_32BIT if data_type is None else data_type
     out = np.zeros((rect[1], rect[0], n), dtype=dtype)
     for y0, h in _row_bands(rect, n):
         part = np.zeros(h * rect[0] * n, dtype=dtype)
@@ -344,7 +345,9 @@ def compare_leaf(l_dev, ref, counts, C, what):
     PASS criterion: max |device - ref| / (max |ref| of that PE) <= 1e-5. f32
     summation in a different order gives ~1e-7..6e-6 on this scale, while a
     lost, duplicated or corrupted message changes a whole M2L contribution and
-    shows up at >= 1e-3 of the PE max.
+    shows up at >= 1e-3 of the PE max. At P = 4 the M2L apply is fp16 (K6, D42):
+    5e-4 (measured 08/12, K32 / K32Z2: median 6-7e-5, max 1.6e-4 per PE), still
+    half the 1e-3 of a lost or corrupted contribution.
     Also printed (informational): the error per coefficient, each scaled by its
     own max over z. With the current (wrong) M2L operator the terms reach 1e16
     and cancel down to ~1e8 in some coefficients, so that view is dominated by
@@ -361,10 +364,11 @@ def compare_leaf(l_dev, ref, counts, C, what):
         return True
     pe_max = np.abs(r4).max(axis=(2, 3), keepdims=True) + 1e-30
     rel_pe = (np.abs(d4 - r4) / pe_max).max(axis=(2, 3))
-    ok = bool(rel_pe.max() <= 1e-5)
+    tol = 5e-4 if fmm_ref.P == 4 else 1e-5
+    ok = bool(rel_pe.max() <= tol)
     wy, wx = np.unravel_index(int(np.argmax(rel_pe)), rel_pe.shape)
     print(f"  l_leaf {what}: error / column max: max {rel_pe.max():.3e} at column (x,y)=({wx},{wy}), "
-          f"median {np.median(rel_pe):.3e}; PEs above 1e-5: {int((rel_pe > 1e-5).sum())}"
+          f"median {np.median(rel_pe):.3e}; PEs above {tol:.0e}: {int((rel_pe > tol).sum())}"
           f"  -> {'OK' if ok else 'MISMATCH'}")
     scale = np.maximum(np.abs(r4).max(axis=2, keepdims=True), 1e-6 * pe_max)
     relx = np.abs(d4 - r4) / scale
