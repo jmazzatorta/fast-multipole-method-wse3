@@ -38,8 +38,9 @@ SWEEP_LMIN = 0          # M2L levels >= this are swept at their own pitch, the o
 
 
 def default_sweep_lmin(h, lzp):
-    """D43 where the level of boxes ZP tall exists (>= 2) and ZP >= 2 (measured on ZP 8 and 2); else D32."""
-    return h - lzp + 1 if h - lzp >= 2 and lzp >= 1 else max(2, h - lzp)
+    """D43 where the level of boxes ZP tall exists (>= 2) and ZP is 2 or 8+ (measured on ZP 8 and 2); else D32.
+    ZP 4 keeps D32 (D44: 128^3 ZP4 lmin 5 is 0.5% faster than D43's 6, same forces)."""
+    return h - lzp + 1 if h - lzp >= 2 and lzp >= 1 and lzp != 2 else max(2, h - lzp)
 
 
 def configure(c, p, zp, lbw=None, sweep_lmin=None):
@@ -47,8 +48,8 @@ def configure(c, p, zp, lbw=None, sweep_lmin=None):
     lbw: log2 of the block width (pe_map.block_shape; default square-ish);
     sweep_lmin: lowest M2L level swept at its own pitch; the levels below are compacted. Default
     (D43, Jacopo 08/12): H - log2 zp + 1, the level whose boxes are exactly ZP tall compacted too,
-    when that level is >= 2 and zp >= 2; otherwise max(2, H - log2 zp) (D32), which stays valid
-    when passed explicitly."""
+    when that level is >= 2 and zp is 2 or >= 8; otherwise (zp 1 or 4, D44) max(2, H - log2 zp)
+    (D32), which stays valid when passed explicitly."""
     global ZP, MAP, PES, SWEEP_LMIN
     S.configure(c, p)
     assert zp & (zp - 1) == 0 and 1 <= zp <= c
