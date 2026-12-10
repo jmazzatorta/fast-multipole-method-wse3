@@ -1,4 +1,23 @@
-// pe.csl - 2.5D FMM, PER-PE PROGRAM
+// pe.csl - 2.5D FMM, PER-PE PROGRAM (plain version, src/; developer guide: src/README.md)
+//
+// CONTENTS (section headers below, in this order):
+//   OPERATOR TABLES, COLUMN BODIES, RESIDENT STATE, SCRATCH, RESULTS
+//                    the per-PE data;
+//   M2L MATH         m2l_pair / m2l_w: one (source, target) pair, W reused per (stop, dz);
+//   PASSES           the pass list, pass_stats, prepare / begin / complete of a pass;
+//   LANES            the four neighbour lanes: on_rx / on_tx;
+//   SWEEP            M2L levels and P2P: the 7 x 7 (3 x 3) walk, z stage, consume;
+//   SHIFT            M2M, L2L and the coarse M2L gather / scatter: masked shifts;
+//   P2M              leaf multipoles from the bodies;
+//   M2M / L2L        the z-local translations and the level buffers;
+//   P2P              the near field of one source cell;
+//   CYCLE COUNTER    per-PE timestamps of every step (the timing source);
+//   ENTRY POINTS     run_p2m / run_pass / run_l2p / run_all, init_position;
+//   HOST POINTERS, COMPTIME.
+// Name prefixes: sw_ sweep state, sz_ its z stage, sc_ its consume position, sf_ shift state,
+// p_ walker pointers of the sweep and the shift (p_r Re, p_rw Rw, p_v Vs, p_vn Vn, p_t T, p_home,
+// p_parent), m2l_ the M2L pair math, p2p_ the near field, pass_ the passes, tsc_ the cycle counter.
+// Decision IDs in comments (D17, D20 .. D32) are listed in src/README.md.
 //
 // Mapping (2.5D with z split): the plane column (pe_x, pe_y) of C leaf cells
 // along Z is cut into NK = C / ZP chunks; this PE is chunk pe_k and holds the
@@ -26,11 +45,11 @@
 // pass moves data by lockstep hops whose transfers both ends know from their
 // position (SWEEP, SHIFT; D32): no header, credit, relay or table.
 //
-// NOTE: the <simprint> debug-print module is not used (its inline byte loop
-// forced --max-inlined-iterations up and cost .data.hi/.text).
+// The <simprint> debug-print module is not used: its inline byte loop needs a
+// higher --max-inlined-iterations and costs .data.hi / .text.
 
-// memcpy params struct from the layout. Declared untyped: the `comptime_struct`
-// type annotation is not accepted by the current cslc (server 1.20.2).
+// memcpy params struct from the layout. Declared untyped: the cslc this was written
+// with (appliance server 1.20.2) did not accept the `comptime_struct` annotation.
 param memcpy_params;
 param bar_x_role : u16;     // barrier.csl
 param bar_y_role : u16;
@@ -117,11 +136,11 @@ var center_x : f32 = 0.0;   // (pe_x + 0.5) * cell_size, fixed for column
 var center_y : f32 = 0.0;   // (pe_y + 0.5) * cell_size, fixed for column
 
 // ===========================================================================
-// OPERATOR TABLES (math block, loaded by host via memcpy; device buffers u32)
+// OPERATOR TABLES (loaded by the host via memcpy, the same on every PE)
 // ===========================================================================
-// Identical to 3D: these are the reused, geometry-independent tables. Signs are
-// 4 bits packed into a u32 (upper 16 bits zero, memcpy requires u32 device
-// buffers). Same per PE (not scaling with C). M2L has no table (kernels.m2l_apply).
+// The geometry-independent M2M and L2L tables of fmm_tables.py (CSR over the
+// target coefficients). Signs are 4 bits packed into a u32 (upper 16 bits zero).
+// They do not grow with C. M2L has no table (kernels.m2l_apply).
 export var m2m_offsets       = @zeros([cons.N_BUCKETS]u16);
 export var m2m_child_indices = @zeros([cons.M2M_N_ENTRIES]u16);
 export var m2m_v_indices     = @zeros([cons.M2M_N_ENTRIES]u16);
@@ -134,7 +153,7 @@ export var l2l_signs          = @zeros([cons.L2L_N_ENTRIES]u32);
 
 
 // ===========================================================================
-// COLUMN BODIES  (Option 1: fixed per-cell blocks)
+// COLUMN BODIES  (fixed per-cell blocks)
 // ===========================================================================
 // Layout: ZP contiguous cell blocks (the PE's leaf cells), each
 //   [ count (1 slot) | body_0 (x,y,z,q) | body_1 | ... | body_{max-1} ]
@@ -195,8 +214,7 @@ export var fmm_done = @zeros([1]u32);
 //
 // INTERACTION LIST (2:1 octree): the two boxes are NOT adjacent
 // (max |d| >= 2) and their PARENTS ARE adjacent (|parent difference| <= 1 on
-// every axis). (The previous guard 2 <= max|d| <= 3 had no parent test and
-// double-counted pairs already covered at the coarser level.)
+// every axis): every pair of far leaf cells is then covered at exactly one level.
 // Translation vector: d = (target - source) * box_size_at_level(level).
 //
 // The parent test in the plane is decided once per stop (m2l_planar); the
@@ -223,7 +241,7 @@ fn expansion_is_zero(exp: [*]f32) bool {
 // Pair (source box z = src_z, target local node tn of box z tzb + tn) at `level`, plane offset
 // (dxp, dyp) = target - source, mxy = max(|dxp|, |dyp|): translate if it is in
 // the interaction list, unless the source or the leaf target is empty. Returns true for a pair of
-// the list (the caller counts it in pass_stats[4]).
+// the list (the caller counts it in pass_stats[ST_WORK]).
 fn m2l_pair(level: u16, dxp: i16, dyp: i16, mxy: i16, src_z: u16, tzb: u16, tn: u16,
             src_exp: [*]f32) bool {
     const tz : u16 = tzb + tn;
@@ -311,19 +329,18 @@ const NPASS : u16 = 3 * cons.TREE_H - 4;
 const PASS_M2L_FIRST : u16 = cons.TREE_H - 2;      // M2L at the leaf level
 const PASS_L2L_FIRST : u16 = 2 * cons.TREE_H - 3;  // L2L 2 -> 3
 const PASS_P2P : u16 = 3 * cons.TREE_H - 5;
-// Pass kinds (constants.csl).
-const KIND_M2M : u16 = cons.MSG_M2M;
-const KIND_M2L : u16 = cons.MSG_M2L;
-const KIND_L2L : u16 = cons.MSG_L2L;
-const KIND_P2P : u16 = cons.MSG_P2P;
-
 // pass_stats (reset when a pass is prepared; the details per pass kind are in
-// SWEEP and SHIFT):
-//   [0] stops with data, or shifts ended here [1] horizontal sends
-//   [2] vertical sends [3] receives
-//   [4] work items (M2L translations / boxes added or copied / P2P
-//       (target cell, source cell) pairs) [5] stray rx (a receive with no
-//       program running) [6] pass done flag [7] protocol errors
+// SWEEP and SHIFT; the host checks [0] .. [4] against zmp_tables and
+// appliance_run.expected_work, [5] [7] must be 0 and [6] 1):
+const ST_STOPS : u16 = 0;       // stops with data, or shifts ended here
+const ST_SENDS_H : u16 = 1;     // horizontal sends
+const ST_SENDS_V : u16 = 2;     // vertical sends
+const ST_RECV : u16 = 3;        // receives
+const ST_WORK : u16 = 4;        // work items: M2L translations / boxes added or copied /
+                                // P2P (target cell, source cell) pairs
+const ST_STRAY : u16 = 5;       // stray rx (a receive with no program running)
+const ST_DONE : u16 = 6;        // pass done flag
+const ST_PROTO : u16 = 7;       // protocol errors
 var pass_stats = @zeros([8]u32);
 // Per-pass copy of pass_stats, written when the pass completes (pass_stats
 // itself is reset by the preparation of the next pass before the host could
@@ -336,25 +353,25 @@ var cur_kind : u16 = 0;         // KIND_* of the current pass
 var pass_dlevel : u16 = 0;      // level of the data the pass sends
 
 fn pass_kind(pass: u16) u16 {
-    if (pass < PASS_M2L_FIRST) return KIND_M2M;
-    if (pass < PASS_L2L_FIRST) return KIND_M2L;
-    if (pass < PASS_P2P) return KIND_L2L;
-    return KIND_P2P;
+    if (pass < PASS_M2L_FIRST) return cons.KIND_M2M;
+    if (pass < PASS_L2L_FIRST) return cons.KIND_M2L;
+    if (pass < PASS_P2P) return cons.KIND_L2L;
+    return cons.KIND_P2P;
 }
 
 // Level of the data each pass sends: M2M c->c-1: c-1; M2L L: L; L2L p->p+1:
 // p; P2P: the leaf level (cell bodies). (Every term stays >= 0 in u16.)
 fn pass_data_level(pass: u16) u16 {
     const k = pass_kind(pass);
-    if (k == KIND_M2M) return (cons.TREE_H - 1) - pass;
-    if (k == KIND_M2L) return (2 * cons.TREE_H - 2) - pass;
-    if (k == KIND_L2L) return (pass + 5) - 2 * cons.TREE_H;
+    if (k == cons.KIND_M2M) return (cons.TREE_H - 1) - pass;
+    if (k == cons.KIND_M2L) return (2 * cons.TREE_H - 2) - pass;
+    if (k == cons.KIND_L2L) return (pass + 5) - 2 * cons.TREE_H;
     return cons.TREE_H;
 }
 
 fn pass_data_ptr(pass: u16) [*]f32 {
     const lv = pass_data_level(pass);
-    if (pass_kind(pass) == KIND_L2L) {
+    if (pass_kind(pass) == cons.KIND_L2L) {
         const l = l_level_ptr(lv);
         return @ptrcast([*]f32, &l.*[0]);
     }
@@ -392,17 +409,17 @@ fn pass_prepare(pass: u16) void {
     err0 = xp.xp_lane_tx_errors();
     if (pass_is_sweep(pass)) {
         sw_prepare(pass_dlevel);
-    } else if (cur_kind == KIND_M2M or cur_kind == KIND_L2L) {
+    } else if (cur_kind == cons.KIND_M2M or cur_kind == cons.KIND_L2L) {
         sf_prepare();
-    } else if (cur_kind == KIND_M2L) {
+    } else if (cur_kind == cons.KIND_M2L) {
         sf_coarse_begin(SF_GATHER);             // coarse level: gather, sweep, scatter
     }
-    if (cur_kind == KIND_P2P) p2p_init();
+    if (cur_kind == cons.KIND_P2P) p2p_init();
 }
 
 // Launch the prepared pass on this PE (host launch).
 fn pass_begin() void {
-    if (pass_active == 0) { pass_stats[7] += 1; return; }    // nothing prepared
+    if (pass_active == 0) { pass_stats[ST_PROTO] += 1; return; }    // nothing prepared
     tsc_mark(1 + cur_pass, 1);
     if (sf_on == 1) {
         sf_run();
@@ -413,16 +430,16 @@ fn pass_begin() void {
 
 // Called once, at the end of the pass's program (sw_finish).
 fn pass_complete() void {
-    pass_stats[6] = 1;
+    pass_stats[ST_DONE] = 1;
     for (@range(u16, 8)) |i| { pass_stats_all[cur_pass * 8 + i] = pass_stats[i]; }
     // Completion action of the pass (local, all its data is in).
     const p = cur_pass;
     const lv = pass_dlevel;
-    if (cur_kind == KIND_M2M) {
+    if (cur_kind == cons.KIND_M2M) {
         // level-lv boxes complete at their owners: z-local lv -> lv-1
         // partials, down to level 2 (the last M2M pass, lv = 2, has no action)
         if (lv > 2 and geom.pe_is_plane_node(pe_x, pe_y, lv) and level_held(lv)) m2m_z_local(lv);
-    } else if (cur_kind == KIND_L2L) {
+    } else if (cur_kind == cons.KIND_L2L) {
         // the level-lv parents are now on every PE holding level lv+1 boxes:
         // z-local lv -> lv+1
         if (geom.pe_is_plane_node(pe_x, pe_y, lv + 1) and level_held(lv + 1)) l2l_z_local(lv);
@@ -450,22 +467,22 @@ var err0 : u16 = 0;
 
 fn on_rx() void {
     if (sw_on != 1) {
-        pass_stats[5] += 1;                    // stray: no program running
+        pass_stats[ST_STRAY] += 1;                    // stray: no program running
         return;
     }
-    pass_stats[3] += 1;
+    pass_stats[ST_RECV] += 1;
     sw_on_done();
 }
 
 fn on_tx(d: u16) void {
     if (!xp.xp_raw_tx_done(d) or sw_on != 1) {
-        pass_stats[7] += 1;
+        pass_stats[ST_PROTO] += 1;
         return;
     }
     if (d < DIR_N) {
-        pass_stats[1] += 1;
+        pass_stats[ST_SENDS_H] += 1;
     } else {
-        pass_stats[2] += 1;
+        pass_stats[ST_SENDS_V] += 1;
     }
     sw_on_done();
 }
@@ -552,7 +569,7 @@ task lane_s_tx_task() void { on_tx(3); }
 // pieces of one cell follow, each after its own z hop into slot S: lo = the top cell of
 // chunk k-1 (up hop), hi = the bottom cell of chunk k+1 (down hop); one slot at any MB.
 // At a stop, one cell per run of consume_task: p2p_from_cell, local (skip i = j) only at
-// stop (0, 0) of an own piece. pass_stats[4] counts (target cell, source cell) pairs, as
+// stop (0, 0) of an own piece. pass_stats[ST_WORK] counts (target cell, source cell) pairs, as
 // before (p2p_accumulate).
 //
 // Host counts: zmp_tables.sweep_expected. Offline mirrors of this section, with the
@@ -622,7 +639,7 @@ var sc_di : u16 = 0;            // dz index (m2l_dz)
 var sc_mxy : i16 = 0;           // max(|dx|, |dy|)
 
 fn pass_is_sweep(pass: u16) bool {
-    return pass == PASS_P2P or (pass_kind(pass) == KIND_M2L and pass_data_level(pass) >= sweep_lmin);
+    return pass == PASS_P2P or (pass_kind(pass) == cons.KIND_M2L and pass_data_level(pass) >= sweep_lmin);
 }
 
 // Called by pass_prepare. The lanes are idle.
@@ -651,7 +668,7 @@ fn sw_prepare(level: u16) void {
     sw_py = sw_s << blk_lbh;
     sw_nown = (sw_n + 3) >> 2;
     sw_rp = 2;
-    if (cur_kind == KIND_P2P) {
+    if (cur_kind == cons.KIND_P2P) {
         sw_nown = P2P_NOWN;
         sw_rp = 1;
     }
@@ -665,7 +682,7 @@ fn sw_prepare(level: u16) void {
     p_vn = &sw_vn;
     sw_ip = 0;
     sw_pend = 0;
-    if (cur_kind == KIND_P2P) {
+    if (cur_kind == cons.KIND_P2P) {
         if (SW_NK > 1) sw_np += 2;
         sw_stage = 1;
         sw_piece_begin();
@@ -710,7 +727,7 @@ fn sw_neighbour_ok(d: u16) bool {
 fn sw_piece_z(ci: u16) i16 {
     const z : i16 = @as(i16, sw_zb);
     if (sw_ghost == 0) return z + @as(i16, sw_first + ci);
-    if (cur_kind == KIND_P2P) {
+    if (cur_kind == cons.KIND_P2P) {
         if (sw_ghost == 1) return z - 1;
         return z + @as(i16, cons.ZP);
     }
@@ -737,7 +754,7 @@ fn sw_slot_ptr(rel: i16) [*]u32 {
 
 // Start piece sw_ip, at stop (0, 0). A P2P ghost piece starts with its z hop.
 fn sw_piece_begin() void {
-    if (cur_kind == KIND_P2P) {
+    if (cur_kind == cons.KIND_P2P) {
         sw_boxes = 1;
         if (sw_ip < sw_nown) {
             sw_ghost = 0;
@@ -770,7 +787,7 @@ fn sw_piece_begin() void {
             p_home = @ptrcast([*]u32, &sw_ghost5);
         }
     }
-    if (cur_kind != KIND_P2P) sw_plen = sw_boxes * cons.C_BUF_SIZE;
+    if (cur_kind != cons.KIND_P2P) sw_plen = sw_boxes * cons.C_BUF_SIZE;
     sw_dx = 0;
     sw_dy = 0;
     sw_tdx = 0;
@@ -819,7 +836,7 @@ fn sw_start_z_p2p() bool {
 // Start one z hop and advance: up hops, down hops, then the first piece. False if this
 // PE has no part in it.
 fn sw_start_z() bool {
-    if (cur_kind == KIND_P2P) return sw_start_z_p2p();
+    if (cur_kind == cons.KIND_P2P) return sw_start_z_p2p();
     const up : bool = sz_up == 1;
     const j : u16 = sz_j;
     if (sz_j < sz_jmax) {
@@ -1033,9 +1050,9 @@ fn sw_arrive() bool {
     sw_ex = sw_eff(sw_dx, sw_selx);
     sw_ey = sw_eff(sw_dy, sw_sely);
     if (!sw_origin_ok(sw_ex * @as(i16, sw_px), sw_ey * @as(i16, sw_py))) return false;
-    pass_stats[0] += 1;
+    pass_stats[ST_STOPS] += 1;
     sc_ci = 0;
-    if (cur_kind == KIND_P2P) return true;
+    if (cur_kind == cons.KIND_P2P) return true;
     if (!sw_tgt) return false;                  // off the compact grid: no target
     const sbx : u16 = @as(u16, @as(i16, sw_tbx) - sw_ex);
     const sby : u16 = @as(u16, @as(i16, sw_tby) - sw_ey);
@@ -1083,13 +1100,13 @@ fn sw_finish() void {
         return;
     }
     sw_on = 0;
-    pass_stats[7] += @as(u32, xp.xp_lane_tx_errors() - err0);
+    pass_stats[ST_PROTO] += @as(u32, xp.xp_lane_tx_errors() - err0);
     pass_complete();
 }
 
 fn sw_on_done() void {
     if (sw_pend == 0) {
-        pass_stats[7] += 1;
+        pass_stats[ST_PROTO] += 1;
         return;
     }
     sw_pend -= 1;
@@ -1106,7 +1123,7 @@ fn sw_on_done() void {
 // it, D21), runs again. With none left the walk goes on.
 fn sw_consume() void {
     const held : [*]u32 = sw_held();
-    if (cur_kind == KIND_P2P) {
+    if (cur_kind == cons.KIND_P2P) {
         // one cell per run; local only at stop (0, 0) of an own piece
         while (sc_ci < sw_boxes) {
             const ci : u16 = sc_ci;
@@ -1135,7 +1152,7 @@ fn sw_consume() void {
                 if (tn >= 0 and tn < @as(i16, sw_n) and
                     m2l_pair(pass_dlevel, sw_ex, sw_ey, sc_mxy, @as(u16, sz), sw_zb, @as(u16, tn),
                              @ptrcast([*]f32, &held[ci * cons.C_BUF_SIZE]))) {
-                    pass_stats[4] += 1;
+                    pass_stats[ST_WORK] += 1;
                     @activate(cons.consume_id);
                     return;
                 }
@@ -1239,7 +1256,7 @@ fn sf_phase_kind(i: u16) u16 {
     if (sf_mode == SF_GATHER) return if (i == 0) SF_PH_X else (if (i == 1) SF_PH_Y else SF_PH_Z);
     if (sf_mode == SF_SCATTER) return if (i == 0) SF_PH_Z else (if (i == 1) SF_PH_Y else SF_PH_X);
     const has_z : u16 = sf_nph - 2;
-    if (cur_kind == KIND_M2M) {
+    if (cur_kind == cons.KIND_M2M) {
         if (i < has_z) return SF_PH_Z;
         return if (i == has_z) SF_PH_X else SF_PH_Y;
     }
@@ -1265,7 +1282,7 @@ fn sf_phase_begin() void {
         }
         return;
     }
-    const m2m : bool = cur_kind == KIND_M2M;
+    const m2m : bool = cur_kind == cons.KIND_M2M;
     if (sf_kind == SF_PH_Z) {
         sf_dir = if (m2m) SF_DN else SF_UP;
         sf_hops = sf_mc;
@@ -1352,10 +1369,10 @@ fn sf_pred(ox: u16, oy: u16, ok: u16) bool {
     if (sf_kind == SF_PH_Z) {
         if ((ox & m1) != 0 or (oy & m1) != 0) return false;
         const r : u16 = ok & (2 * sf_mc - 1);
-        return if (cur_kind == KIND_M2M) r == sf_mc else r == 0;
+        return if (cur_kind == cons.KIND_M2M) r == sf_mc else r == 0;
     }
     if (!sf_held(sf_lv, ok)) return false;
-    if (cur_kind == KIND_M2M) {
+    if (cur_kind == cons.KIND_M2M) {
         if (sf_kind == SF_PH_X) return (ox & m2) == s and (oy & m1) == 0;
         return (ox & m2) == 0 and (oy & m2) == s;
     }
@@ -1451,9 +1468,9 @@ fn sf_start_hop() bool {
 // The end of a shift: the PE that received its last hop adds or copies.
 fn sf_end() void {
     if (sf_rx_last) {
-        pass_stats[0] += 1;
-        store_boxes(sf_slot(), sf_piece_boxes(), @ptrcast([*]f32, p_r), cur_kind == KIND_M2M);
-        if (sf_mode == SF_PAIR) pass_stats[4] += @as(u32, sf_piece_boxes());
+        pass_stats[ST_STOPS] += 1;
+        store_boxes(sf_slot(), sf_piece_boxes(), @ptrcast([*]f32, p_r), cur_kind == cons.KIND_M2M);
+        if (sf_mode == SF_PAIR) pass_stats[ST_WORK] += @as(u32, sf_piece_boxes());
     }
     sf_rx_last = false;
     sf_h = 0;
@@ -1484,7 +1501,7 @@ fn sf_run() void {
 }
 
 // ===========================================================================
-// P2M  (phase b core: zero communication)
+// P2M  (no communication)
 // ===========================================================================
 // For each leaf cell of this PE, build its 3D multipole from the bodies stored
 // in that cell's block. Writes into m_leaf[local index].
@@ -1757,7 +1774,7 @@ fn p2p_accumulate(tn: u16, src: [*]u32, own: bool) void {
     const scount : u16 = @as(u16, src[0]);
     const tblk : u16 = tn * CELL_BLOCK;
     const n : u16 = @as(u16, bodies_col[tblk]);
-    pass_stats[4] += 1;     // (target cell, source cell) pairs (diagnostic)
+    pass_stats[ST_WORK] += 1;     // (target cell, source cell) pairs (diagnostic)
     if (n == 0 or scount == 0) return;
     const fo : u16 = tn * (max_bodies_pe * 4);
     const tx = p2p_stride4(@ptrcast([*]f32, &bodies_col[tblk + 1]), n);

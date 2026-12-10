@@ -1,11 +1,10 @@
-// kernels.csl - FMM mathematical kernels (2.5D), PACKED SIGNS
+// kernels.csl - FMM mathematical kernels (plain version, src/)
 //
-// Reused UNCHANGED from the 3D implementation: the translation operators
-// (M2M/M2L/L2L), the solid-harmonics recurrences, and the packed-sign decode
-// are all geometry-independent. They depend only on the relative translation
-// vector between two cells and on the expansion order P, never on how cells are
-// mapped onto the PE mesh. An M2L between two cubes separated by (+2,-1,0) uses
-// the same matrix in 3D and in 2.5D. Only the communication layer changes.
+// The translation operators (M2M / M2L / L2L), the solid-harmonics recurrences,
+// L2P and the packed-sign decode. None of them depends on how cells are mapped
+// onto the PEs: a translation depends only on its vector and on the expansion
+// order P (an M2L between two boxes (+2, -1, 0) apart is the same operator at
+// every position of a level), L2P only on the body offset from the cell centre.
 //
 // Packed signs: the four sign arrays (sign_rr/ri/ir/ii) are packed into a
 // single value, 4 bits per entry:
@@ -108,14 +107,6 @@ fn compute_solid_harmonics(dx: f32, dy: f32, dz: f32, buf: *[C_BUF_SIZE]f32) voi
     }
 }
 
-
-// --- M2M Translation (PACKED SIGNS) ---
-//
-// Pure function: translates a child multipole into its parent using the
-// precomputed sparse table (offsets / child_indices / v_indices / signs). It
-// knows nothing about where the data physically lives. In 2.5D the caller has
-// already brought the source expansion into local SRAM (via a plane exchange);
-// the accumulation here is identical to 3D.
 
 // --- Sparse translation (M2M / L2L; M2L: m2l_apply) ---
 //
@@ -441,9 +432,8 @@ fn evaluate_l2p(
     }
 
     pot.* = p_acc;
-    // Force = +grad(phi): the convention of P2P (apply in pe.csl) and of the
-    // direct N-body reference. (It returned -grad(phi) before, i.e. the far
-    // field had the opposite sign of the near field.)
+    // Force = +grad(phi): the convention of P2P (p2p_accumulate in pe.csl) and
+    // of the direct N-body reference.
     fx.* = gx;
     fy.* = gy;
     fz.* = gz;

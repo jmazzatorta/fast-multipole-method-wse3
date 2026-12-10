@@ -2,10 +2,8 @@
 //
 // Split into two clearly separated blocks:
 //
-//   [A] ALGEBRAIC / GEOMETRIC constants. Foundational, geometry-independent or
-//       derived from the table generator. Fixed now. These are reused from the
-//       3D implementation or recomputed; none depend on the communication
-//       design.
+//   [A] ALGEBRAIC / GEOMETRIC constants: tree, z split, expansion sizes and
+//       operator table sizes, all derived from the compile parameters.
 //
 //   [B] COMMUNICATION constants (pass kinds, piece size, lane task ids).
 
@@ -80,11 +78,11 @@ const N_BUCKETS : u16 = N_COEFFS + 1;                  // 16 at P=4
 //
 // See the LANES, SWEEP and SHIFT sections of pe.csl.
 
-// --- Pass kinds ---------------------------------------------------------
-const MSG_M2M : u16 = 0;
-const MSG_M2L : u16 = 1;
-const MSG_L2L : u16 = 2;
-const MSG_P2P : u16 = 3;
+// --- Pass kinds (pe.csl pass_kind) ----------------------------------------
+const KIND_M2M : u16 = 0;
+const KIND_M2L : u16 = 1;
+const KIND_L2L : u16 = 2;
+const KIND_P2P : u16 = 3;
 
 // --- Pieces: at most K boxes per transfer -------------------------------
 // A sweep or shift moves at most K boxes (consecutive z) of one chunk per transfer;

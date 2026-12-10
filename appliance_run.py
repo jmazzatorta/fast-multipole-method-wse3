@@ -674,6 +674,8 @@ def main():
     out_dir_ex = ensure_extracted(artifact, args.extracted_dir, args.label)
     with open(os.path.join(out_dir_ex, "out.json")) as f:
         compile_data = json.load(f)
+    assert "variant" in compile_data["params"], \
+        "artifact built before the src/ / src-opt/ split (no variant parameter): recompile"
     variant = VARIANTS[int(compile_data["params"]["variant"])]
     C = int(compile_data["params"]["cells_per_side"])
     P = int(compile_data["params"]["order_p"])
