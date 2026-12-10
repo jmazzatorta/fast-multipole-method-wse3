@@ -365,10 +365,8 @@ def compare_leaf(l_dev, ref, counts, C, what):
     shows up at >= 1e-3 of the PE max. With an fp16 M2L apply (opt at P = 4, K6,
     D42, e2_fp16): 5e-4 (measured 08/12, K32 / K32Z2: median 6-7e-5, max 1.6e-4
     per PE), still half the 1e-3 of a lost or corrupted contribution.
-    Also printed (informational): the error per coefficient, each scaled by its
-    own max over z. With the current (wrong) M2L operator the terms reach 1e16
-    and cancel down to ~1e8 in some coefficients, so that view is dominated by
-    f32 cancellation and is not a pass criterion until the math is fixed."""
+    Also printed (informational, not a criterion): the error per coefficient,
+    each scaled by its own max over z."""
     import fmm_ref
     nb = fmm_ref.C_BUF_SIZE
     d4 = l_dev.astype(np.float64).reshape(C, C, C, nb)
@@ -511,17 +509,14 @@ def verify_passes(pass_stats, leaf_checkpoints, bodies, C, max_bodies_pe, sample
                 continue
             leaf = assemble_leaf(leaf_checkpoints[k], C)
             if name.startswith("M2L"):
-                # device math: M2L corrected (irregular harmonics), see fmm_tables
-                ref = fmm_ref.m2l_leaf_only(binned, ops="fixed")
+                ref = fmm_ref.m2l_leaf_only(binned)
                 allok &= compare_leaf(leaf, ref, binned[1], C, f"after {name}")
                 allok &= physics_check_m2l_leaf(leaf, bodies, C, max_bodies_pe, sample)
             else:
-                # Whole pipeline (M2M, M2L at every level, L2L) vs the
-                # reference with the device math (corrected M2L and L2L).
+                # Whole pipeline (M2M, M2L at every level, L2L) vs the reference
                 mlev = fmm_ref.upward(fmm_ref.p2m(binned))
                 ref = fmm_ref.to_device_layout(
-                    fmm_ref.downward(mlev, m2l_ops="fixed", l2l_ops="fixed",
-                                     e2=e2_fp16())[fmm_ref.TREE_H])
+                    fmm_ref.downward(mlev, e2=e2_fp16())[fmm_ref.TREE_H])
                 allok &= compare_leaf(leaf, ref, binned[1], C, f"after {name}")
     except Exception as e:
         allok = False
@@ -659,16 +654,10 @@ def main():
             parser.error("this device_data.npz has no variant (saved before the split): pass --variant")
         else:
             variant = args.variant
-        # runs saved before GEN have no order_p (P = 4), before G no zp (ZP = C)
-        configure_order(int(d["C"]), int(d["order_p"]) if "order_p" in d.files else 4,
-                        int(d["zp"]) if "zp" in d.files else int(d["C"]),
-                        int(d["blk_lbw"]) if "blk_lbw" in d.files else None,
-                        int(d["sweep_lmin"]) if "sweep_lmin" in d.files else None,
-                        variant=variant)
+        configure_order(int(d["C"]), int(d["order_p"]), int(d["zp"]), int(d["blk_lbw"]),
+                        int(d["sweep_lmin"]), variant=variant)
         ps = {int(k[6:]): d[k] for k in d.files if k.startswith("stats_")}
-        # leaf_<k>: l_leaf after pass k (l4_<k> in runs saved before GEN)
-        cp = {int(k.split("_")[1]): d[k] for k in d.files
-              if k.startswith("leaf_") or k.startswith("l4_")}
+        cp = {int(k[5:]): d[k] for k in d.files if k.startswith("leaf_")}   # l_leaf after pass k
         ok = verify_passes(ps, cp, d["bodies"], int(d["C"]), int(d["max_bodies_pe"]),
                            args.check_sample)
         if "forces" in d.files:
@@ -690,17 +679,12 @@ def main():
     P = int(compile_data["params"]["order_p"])
     zp = 1 << int(compile_data["params"]["zp_log"])
     blk_lbw = int(compile_data["params"]["blk_lbw"])
-    # An artifact from before the sweep has no sweep_lmin: nothing swept.
-    sweep_lmin = compile_data["params"].get("sweep_lmin")
-    configure_order(C, P, zp, blk_lbw, None if sweep_lmin is None else int(sweep_lmin),
-                    variant=variant)
+    sweep_lmin = int(compile_data["params"]["sweep_lmin"])
+    configure_order(C, P, zp, blk_lbw, sweep_lmin, variant=variant)
     import zmp_tables
-    sweep_lmin = zmp_tables.SWEEP_LMIN
     pmap = zmp_tables.MAP
     assert pmap.lbh == int(compile_data["params"]["blk_lbh"])
     max_bodies_pe = int(compile_data["params"]["max_bodies_pe"])
-    assert "mp_ent_cap" not in compile_data["params"], \
-        "artifact built with the D17 transport: this host does not load its tables, recompile"
     rect = (pmap.width, pmap.height)          # program rectangle (W, H) in PEs
     total_pe = rect[0] * rect[1]
 
@@ -787,8 +771,6 @@ def main():
     # operator tables (generated on the fly, see fmm_tables.py)
     import fmm_tables
     math = fmm_tables.device_tables()
-    assert "m2l_n_entries" not in compile_data["params"], \
-        "artifact built with the M2L table: this host does not load it, recompile"
     sizes = fmm_tables.table_sizes()
     for nm in ("m2m", "l2l"):
         nc = int(compile_data["params"][f"{nm}_n_entries"])
@@ -837,8 +819,6 @@ def main():
 
             # bodies (per-PE)
             h2d_per_pe_u32(runner, sym["bodies_col"], bodies_flat, rect, col_len)
-
-            sym["fmm_done"] = runner.get_id("ptr_fmm_done")
 
             # PROBE 0: read fmm_done BEFORE any launch. The device is freshly
             # initialized; fmm_done is @zeros so this should return all zeros

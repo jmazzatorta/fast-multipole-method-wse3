@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """fmm_ref.py - float32 NumPy reference of the 2.5D FMM that runs on the WSE-3.
 
-Mirrors the device math in kernels.csl / pe.csl / geometry.csl:
+Mirrors the device math of both versions (src/ and src-opt/: kernels.csl,
+pe.csl, geometry.csl):
 
-  kernels.csl  compute_solid_harmonics      (order P,  C_BUF_SIZE floats)
-  kernels.csl  compute_solid_harmonics_2p   (order 2P, C_BUF_M2L_SIZE floats)
-  kernels.csl  translate                    (CSR loop, packed 4-bit signs)
-               translate_m2l on the device has no table: same terms in another
-               order, so M2L agrees with this reference up to f32 rounding
-  kernels.csl  evaluate_l2p                 (potential and force = -grad phi)
+  kernels.csl  compute_solid_harmonics      (order P, C_BUF_SIZE floats)
+  kernels.csl  translate                    (M2M / L2L: CSR loop, packed 4-bit signs)
+  kernels.csl  m2l_prepare / m2l_apply      (M2L: irregular harmonics of order 2P,
+               compute_irregular_harmonics_2p; the device applies them without a
+               table, the same terms in another order, so M2L agrees with this
+               reference up to f32 rounding; the CSR table here is fmm_tables')
+  kernels.csl  evaluate_l2p                 (potential and force = +grad phi)
   pe.csl       compute_p2m_cell             (multipole about the leaf centre)
-  pe.csl       m2m_z_local + plane combine  (upward pass, levels TREE_H -> ... -> 2)
-  pe.csl       apply_m2l_message            (M2L, physical vector d * box_size)
-  pe.csl       l2l_z_local + plane copy     (downward pass, levels 2 -> ... -> TREE_H)
-  pe.csl       run_l2p, apply_p2p_message / p2p_self_and_zlocal
+  pe.csl       m2m_z_local + M2M shifts     (upward pass, levels TREE_H -> ... -> 2)
+  pe.csl       m2l_pair                     (M2L, physical vector d * box_size)
+  pe.csl       l2l_z_local + L2L shifts     (downward pass, levels 2 -> ... -> TREE_H)
+  pe.csl       L2P, p2p_accumulate          (far field, then the near field)
+  src-opt/ only, at P = 4 (e2=True): the degree-(P + 1) row of the level-2 locals
+               (m2l_hi_level, l2l_hi_level). The fp16 M2L apply of src-opt/ is not
+               emulated: the host checks it with a wider tolerance (appliance_run).
 
 Every kernel is vectorised over a leading batch axis, but each batch element
 goes through exactly the scalar f32 operation sequence of the CSL code (same
@@ -31,8 +36,6 @@ The expansion order P and the mesh side C (cells per side, leaf level TREE_H
 = log2 C) are module settings: set_order(P) (default 4) and set_mesh(C)
 (default 16). Every function reads the current values.
 """
-import os
-
 import numpy as np
 
 f32 = np.float32
@@ -106,129 +109,34 @@ class OpTable:
 
 
 def load_tables():
-    """Return dict op -> OpTable (cached):
-      'm2m', 'm2l', 'l2l'       : the device tables (fmm_tables.py)
-      'm2l_fixed', 'l2l_fixed'  : corrected tables (same CSR / packed-sign
-                                  format, see gen_*_fixed below).
-    Built for the current P (set_order drops the cache)."""
+    """dict op -> OpTable of fmm_tables.device_tables (m2m, m2l, l2l), cached;
+    built for the current P (set_order drops the cache). The device has no M2L
+    table: 'm2l' holds the same terms for this reference."""
     global _TABLES
     if _TABLES is None:
         m = fmm_tables.device_tables()
-        # 'm2l' (ops='csl') = the FORMER device table (regular harmonics), to
-        # reproduce older runs; 'm2l_fixed' = the current device table.
         _TABLES = {"m2m": OpTable(m["m2m"], "child_indices"),
-                   "m2l": OpTable(fmm_tables._pack(fmm_tables.gen_m2l_tables_regular(),
-                                                   "source_indices"), "source_indices"),
-                   # 'l2l' (ops='csl') = the FORMER device table (= M2M table)
-                   "l2l": OpTable(fmm_tables._pack(fmm_tables.gen_m2m_tables(),
-                                                   "source_indices"), "source_indices"),
-                   "m2l_fixed": OpTable(gen_m2l_table_fixed(), "source_indices"),
-                   "l2l_fixed": OpTable(gen_l2l_table_fixed(), "source_indices")}
+                   "m2l": OpTable(m["m2l"], "source_indices"),
+                   "l2l": OpTable(m["l2l"], "source_indices")}
     return _TABLES
 
 
-# --------------------------------------------------------------------------
-# Corrected operator tables (diagnostic / proposed fix), same format as the
-# generator in gen_agendas25d.py: CSR over target (l,m>=0) in m-outer/l-inner
-# order, entries (source float idx, v float idx, packed signs).
-#
 # Normalisation (that of the device recurrences, verified numerically):
 #   R_l^m = r^l P_l^m(cos t) e^{i m phi} / (l+m)!      (regular, P2M/M2M/L2P)
 #   I_l^m = (l-m)! P_l^m(cos t) e^{i m phi} / r^{l+1}  (irregular)
 #   X^{-m} = (-1)^m conj(X^m) for both.
 #   M_n^k = sum q R_n^k(x - c);  1/|u - a| = sum conj(R_n^k(a)) I_n^k(u);
 #   phi(y) = sum_{j,p} L_j^p R_j^p(y)  (what evaluate_l2p computes).
-# Then:
+# Then (fmm_tables.gen_m2l_tables, gen_l2l_tables):
 #   M2L: L_j^p = (-1)^j sum_{n,k} M_n^k conj(I_{n+j}^{p+k}(v)), v = c_t - c_s
 #   L2L: Lc_n^k = sum_{j>=n,p} Lp_j^p R_{j-n}^{p-k}(w),           w = c_c - c_p
-# --------------------------------------------------------------------------
 def _gen_mem_idx(l, m, order):
+    """Float index of Re X_l^m in an order-`order` buffer (m outer, l inner)."""
     pos = 0
     for mm in range(m):
         pos += order + 1 - mm
     pos += l - m
     return pos * 2
-
-
-def _pack_signs(s_rr, s_ri, s_ir, s_ii):
-    bits = 0
-    if s_rr < 0: bits |= 1
-    if s_ri < 0: bits |= 2
-    if s_ir < 0: bits |= 4
-    if s_ii < 0: bits |= 8
-    return bits
-
-
-def _par(k):
-    return 1.0 if abs(k) % 2 == 0 else -1.0
-
-
-def _flatten(target):
-    offsets, idxA, idxV, signs = [], [], [], []
-    cur = 0
-    for m in range(P + 1):
-        for l in range(m, P + 1):
-            offsets.append(cur)
-            for (a, v, s) in target[(l, m)]:
-                idxA.append(a); idxV.append(v); signs.append(s)
-            cur += len(target[(l, m)])
-    offsets.append(cur)
-    return {"offsets": np.array(offsets, np.uint16),
-            "source_indices": np.array(idxA, np.uint16),
-            "v_indices": np.array(idxV, np.uint16),
-            "signs": np.array(signs, np.uint32)}
-
-
-def _src_signs(k):
-    """(sign_re, sign_im) to read X^k from the stored X^{|k|}."""
-    return (_par(k), -_par(k)) if k < 0 else (1.0, 1.0)
-
-
-def gen_m2l_table_fixed():
-    """Corrected M2L table for v_buf = irregular harmonics I(v) of order 2P
-    (compute_irregular_harmonics_2p). Same entries as the device table
-    (375 for P = 4)."""
-    target = {(l, m): [] for l in range(P + 1) for m in range(l + 1)}
-    for j in range(P + 1):
-        for p in range(j + 1):
-            g = -1.0 if j % 2 else 1.0
-            for n in range(P + 1):
-                for k in range(-n, n + 1):
-                    csr, csi = _src_signs(k)
-                    vl, vm = n + j, p + k
-                    # conj(I^vm) from stored I^{|vm|}
-                    if vm >= 0:
-                        vsr, vsi = 1.0, -1.0
-                    else:
-                        vsr, vsi = _par(vm), _par(vm)
-                    target[(j, p)].append((
-                        _gen_mem_idx(n, abs(k), P),
-                        _gen_mem_idx(vl, abs(vm), 2 * P),
-                        _pack_signs(g * csr * vsr, -g * csi * vsi,
-                                    g * csr * vsi, g * csi * vsr)))
-    return _flatten(target)
-
-
-def gen_l2l_table_fixed():
-    """Corrected L2L table for v_buf = regular harmonics R(w) of order P,
-    w = child centre - parent centre (the device's negated
-    get_translation_vector)."""
-    target = {(l, m): [] for l in range(P + 1) for m in range(l + 1)}
-    for n in range(P + 1):
-        for k in range(n + 1):
-            for j in range(n, P + 1):
-                for p in range(-j, j + 1):
-                    vl, vm = j - n, p - k
-                    if abs(vm) > vl:
-                        continue
-                    csr, csi = _src_signs(p)
-                    vsr, vsi = _src_signs(vm)
-                    target[(n, k)].append((
-                        _gen_mem_idx(j, abs(p), P),
-                        _gen_mem_idx(vl, abs(vm), P),
-                        _pack_signs(csr * vsr, -(csi * vsi),
-                                    csr * vsi, csi * vsr)))
-    return _flatten(target)
 
 
 # --------------------------------------------------------------------------
@@ -281,15 +189,9 @@ def compute_solid_harmonics(dx, dy, dz):
     return _solid_harmonics(dx, dy, dz, P)
 
 
-def compute_solid_harmonics_2p(dx, dy, dz):
-    """kernels.csl compute_solid_harmonics_2p: order 2P -> (..., C_BUF_M2L_SIZE)
-    f32."""
-    return _solid_harmonics(dx, dy, dz, 2 * P)
-
-
 def compute_irregular_harmonics_2p(dx, dy, dz, order=None):
-    """kernels.m2l_harmonics: irregular solid harmonics I_l^m(v), order 2P
-    (or `order`), same buffer layout as compute_solid_harmonics_2p.
+    """kernels.csl M2L harmonics: irregular solid harmonics I_l^m(v), order 2P
+    (or `order`), interleaved re/im, m-outer / l-inner (as _solid_harmonics).
     Trig-free Cartesian recurrence, one sqrt and one division:
       I_0^0 = 1/r
       I_m^m = -(2m-1) (x + i y) / r^2 * I_{m-1}^{m-1}
@@ -336,7 +238,7 @@ def translate(v, src, tgt, table):
     """Port of kernels.csl translate. ACCUMULATES into tgt (in place, +=).
 
     v:   (K, nv) or (nv,) translation-vector harmonics (broadcast), nv =
-         C_BUF_SIZE (M2M / L2L) or C_BUF_M2L_SIZE (M2L)
+         C_BUF_SIZE (M2M / L2L) or C_BUF_M2L_SIZE (M2L: irregular, order 2P)
     src: (K, C_BUF_SIZE) source expansions
     tgt: (K, C_BUF_SIZE) target expansions, modified in place and returned
     """
@@ -394,7 +296,8 @@ def evaluate_l2p(dx, dy, dz, l_coeffs):
     """Port of kernels.csl evaluate_l2p, batched over K evaluation points.
     dx,dy,dz: (K,) f32 offsets point - expansion centre; l_coeffs:
     (K, C_BUF_SIZE).
-    Returns pot, fx, fy, fz, each (K,) f32. Force = -grad(phi)."""
+    Returns pot, fx, fy, fz, each (K,) f32. Force = +grad(phi), the
+    convention of P2P and of the direct sum: f = sum q (x_s - x_t) / r^3."""
     l_coeffs = np.asarray(l_coeffs, dtype=f32)
     r_buf = compute_solid_harmonics(dx, dy, dz)
     K = r_buf.shape[0]
@@ -427,7 +330,7 @@ def evaluate_l2p(dx, dy, dz, l_coeffs):
             gy = gy + w * (l_r * dRy_r - l_i * dRy_i)
             gz = gz + w * (l_r * dRz_r - l_i * dRz_i)
             idx += 1
-    return p_acc, -gx, -gy, -gz
+    return p_acc, gx, gy, gz
 
 
 # --------------------------------------------------------------------------
@@ -516,7 +419,7 @@ def p2m(bodies_or_binned):
 
 
 # --------------------------------------------------------------------------
-# M2M  (pe.csl m2m_z_local + m2m_plane_send_up / m2m_plane_accumulate)
+# M2M  (pe.csl m2m_z_local + the M2M shifts)
 # --------------------------------------------------------------------------
 def _child_vec_harmonics(child_level):
     """Harmonics of -get_translation_vector(cid, child_level) for cid 0..7
@@ -526,12 +429,12 @@ def _child_vec_harmonics(child_level):
     return compute_solid_harmonics(-vx, -vy, -vz)
 
 
-# Plane-combine arrival order assumed at the representative (the true order
-# depends on the router; it only affects f32 rounding).
+# Order of the four plane partials added at the parent's owner (on the device:
+# the order the M2M shifts deliver them; it only affects f32 rounding).
 _PLANE_ORDER = [(0, 0), (1, 0), (0, 1), (1, 1)]
 
 
-def m2m_level(m_child, child_level, tables=None):
+def m2m_level(m_child, child_level):
     """One upward step child_level -> child_level-1. m_child:
     (n,n,n,C_BUF_SIZE) indexed [x,y,z] at child_level. Returns parent
     (n/2,n/2,n/2,C_BUF_SIZE).
@@ -540,7 +443,7 @@ def m2m_level(m_child, child_level, tables=None):
     block): partial[pz] = 0; partial += T(cid0) M[2pz]; partial += T(cid1)
     M[2pz+1]; then the parent representative sums the four partials (plain
     add, all are about the parent centre)."""
-    tb = (tables or load_tables())["m2m"]
+    tb = load_tables()["m2m"]
     vh = _child_vec_harmonics(child_level)
     n = m_child.shape[0]
     h = n // 2
@@ -561,49 +464,23 @@ def m2m_level(m_child, child_level, tables=None):
     return out
 
 
-def upward(m_leaf, tables=None, device_race=False):
+def upward(m_leaf):
     """Returns {L: m_L} for L = TREE_H (= m_leaf) down to 2 (levels 1, 0 not
-    needed).
-
-    device_race=True models what the former pe.csl run_m2m_upward computed:
-    the loop ran m2m_z_local(TREE_H-1) on a level-(TREE_H-1) representative
-    BEFORE the plane partials from the other 3 PEs of its 2x2 block could be
-    accumulated (they are processed by rx tasks, which only run after the
-    kernel function returns). m_{TREE_H-1} ends up complete, but
-    m_{TREE_H-2} (and the levels above it) is built only from the
-    representatives' own-column partials of m_{TREE_H-1}."""
-    H = TREE_H
-    mlev = {H: m_leaf}
-    for L in range(H, 2, -1):          # child level L -> parent level L-1
-        src = mlev[L]
-        if device_race and L == H - 1:
-            # own-column partial of each level-(H-1) rep = z-local M2M of its
-            # column
-            tb = (tables or load_tables())["m2m"]
-            vh = _child_vec_harmonics(H)
-            h = C // 2
-            src = np.zeros((h, h, h, C_BUF_SIZE), dtype=f32)
-            for bz in (0, 1):
-                s = m_leaf[0::2, 0::2, bz::2, :].reshape(-1, C_BUF_SIZE)
-                tgt = src.reshape(-1, C_BUF_SIZE)
-                translate(vh[bz << 2], s, tgt, tb)
-                src = tgt.reshape(h, h, h, C_BUF_SIZE)
-        mlev[L - 1] = m2m_level(src, L, tables)
+    needed)."""
+    mlev = {TREE_H: m_leaf}
+    for L in range(TREE_H, 2, -1):          # child level L -> parent level L-1
+        mlev[L - 1] = m2m_level(mlev[L], L)
     return mlev
 
 
 # --------------------------------------------------------------------------
-# M2L  (pe.csl apply_m2l_message)
+# M2L  (pe.csl m2l_pair)
 # --------------------------------------------------------------------------
-def interaction_offsets(level=None):
+def interaction_offsets():
     """All candidate M2L offsets d = target - source (box units), in
-    lexicographic order: 2 <= max(|dx|,|dy|,|dz|) <= 3. Under the correct
-    list (parents adjacent) |d| can never exceed 3, so this is a superset of
-    both lists; _m2l_mask() selects, per offset, the target boxes for which
-    the pair is in the list:
-      mode='correct' : parents adjacent (Chebyshev <= 1) and boxes not adjacent
-      mode='csl'     : 2 <= max(|dx|,|dy|,|dz|) <= 3 only (pe.csl:722 guard)
-    """
+    lexicographic order: 2 <= max(|dx|,|dy|,|dz|) <= 3. With parents adjacent
+    |d| never exceeds 3, so this is a superset of the list; _m2l_mask()
+    selects, per offset, the target boxes for which the pair is in it."""
     out = []
     for dx in range(-3, 4):
         for dy in range(-3, 4):
@@ -614,9 +491,10 @@ def interaction_offsets(level=None):
     return out
 
 
-def _m2l_mask(level, d, mode):
+def _m2l_mask(level, d):
     """Boolean (n,n,n) mask over TARGET boxes t for which source s = t - d
-    exists and (t, s) is in the interaction list."""
+    exists and (t, s) is in the interaction list: parents adjacent (Chebyshev
+    <= 1) and boxes not adjacent."""
     n = 1 << level
     idx = np.arange(n)
     mask = np.ones((n, n, n), dtype=bool)
@@ -624,58 +502,40 @@ def _m2l_mask(level, d, mode):
         t = idx
         s = idx - dd
         ok = (s >= 0) & (s < n)
-        if mode == "correct":
-            ok &= np.abs((t >> 1) - (s >> 1)) <= 1
+        ok &= np.abs((t >> 1) - (s >> 1)) <= 1
         shape = [1, 1, 1]
         shape[ax] = n
         mask &= ok.reshape(shape)
-    if mode == "csl":
-        mx = max(abs(x) for x in d)
-        if mx < 2 or mx > 3:
-            mask[:] = False
-    elif mode == "correct":
-        if max(abs(x) for x in d) < 2:
-            mask[:] = False
-    else:
-        raise ValueError(mode)
+    if max(abs(x) for x in d) < 2:
+        mask[:] = False
     return mask
 
 
-def m2l_level(m, level, l_out=None, mode="correct", sign=+1, ops="csl",
-              tables=None, chunk=1 << 20):
+def m2l_level(m, level, l_out=None, chunk=1 << 20):
     """Apply M2L at `level` into l_out (zeros if None) and return it.
 
     m: (n,n,n,C_BUF_SIZE) multipoles at `level`. For every interacting
-    (target t, source s) the device translation vector is d * box_size_at_level[level]
-    with d = sign * (t - s) (sign=+1 is the device convention: dz = tz - sz in
-    apply_m2l_message). Accumulation order into a target: offsets in the
-    lexicographic order of interaction_offsets().
+    (target t, source s) the translation vector is d * box_size_at_level[level]
+    with d = t - s, and the operator the irregular harmonics of order 2P
+    (compute_irregular_harmonics_2p) with fmm_tables' M2L table. Accumulation
+    order into a target: offsets in the lexicographic order of
+    interaction_offsets().
 
     The pairs are translated offset by offset, in pieces of at most `chunk`
     pairs (memory ~ chunk * 0.7 KiB). translate() works pair by pair and a
-    target appears once per offset, so the result does not depend on `chunk`.
-
-    ops='csl'  : device as written (compute_solid_harmonics_2p + device m2l table)
-    ops='fixed': irregular harmonics + corrected table (gen_m2l_table_fixed)"""
-    tabs = tables or load_tables()
-    if ops == "csl":
-        tb, harm = tabs["m2l"], compute_solid_harmonics_2p
-    elif ops == "fixed":
-        tb, harm = tabs["m2l_fixed"], compute_irregular_harmonics_2p
-    else:
-        raise ValueError(ops)
+    target appears once per offset, so the result does not depend on `chunk`."""
+    tb = load_tables()["m2l"]
     n = 1 << level
     if l_out is None:
         l_out = np.zeros((n, n, n, C_BUF_SIZE), dtype=f32)
     bs = BOX_SIZE_AT_LEVEL[level]
-    for d in interaction_offsets(level):
-        mask = _m2l_mask(level, d, mode)
+    for d in interaction_offsets():
+        mask = _m2l_mask(level, d)
         if not mask.any():
             continue
-        dd = [sign * x for x in d]
-        fx, fy, fz = get_physical_distances(dd[0], dd[1], dd[2], bs)
-        v = harm(np.array([fx], f32), np.array([fy], f32),
-                 np.array([fz], f32))[0]
+        fx, fy, fz = get_physical_distances(d[0], d[1], d[2], bs)
+        v = compute_irregular_harmonics_2p(np.array([fx], f32), np.array([fy], f32),
+                                           np.array([fz], f32))[0]
         T = np.argwhere(mask)
         S = T - np.asarray(d)[None, :]
         for a in range(0, len(T), chunk):
@@ -689,31 +549,25 @@ def m2l_level(m, level, l_out=None, mode="correct", sign=+1, ops="csl",
     return l_out
 
 
-def m2l_leaf_only(bodies, mode="correct", sign=+1, ops="csl", tables=None):
-    """P2M then ONLY the leaf-level (TREE_H) M2L (correct list) into a zeroed
-    leaf local buffer. Returns the device layout (C, C, C*C_BUF_SIZE) f32
-    indexed (py, px, z*C_BUF_SIZE+k). ops='csl' (default) reproduces the
-    former device kernels/tables; ops='fixed' uses the corrected M2L operator
-    (the current device math)."""
-    m_leaf = p2m(bodies)
-    l_leaf = m2l_level(m_leaf, TREE_H, None, mode=mode, sign=sign, ops=ops,
-                       tables=tables)
-    return to_device_layout(l_leaf)
+def m2l_leaf_only(bodies):
+    """P2M then ONLY the leaf-level (TREE_H) M2L into a zeroed leaf local
+    buffer (appliance_run's check after the leaf M2L pass). Returns the device
+    layout (C, C, C*C_BUF_SIZE) f32 indexed (py, px, z*C_BUF_SIZE+k)."""
+    return to_device_layout(m2l_level(p2m(bodies), TREE_H))
 
 
 # --------------------------------------------------------------------------
-# L2L  (pe.csl l2l_z_local + l2l_plane_receive)
+# L2L  (pe.csl l2l_z_local + the L2L shifts)
 # --------------------------------------------------------------------------
-def l2l_level(l_parent, l_child, parent_level, ops="csl", tables=None):
+def l2l_level(l_parent, l_child, parent_level):
     """Downward step parent_level -> parent_level+1, ACCUMULATING into
     l_child (which already holds the child-level M2L result) and returning it.
 
-    Plane copy: every PE of a 2x2 block holds the parent representative's
-    local expansion; each then applies the Z-local L2L with its own plane
-    bits and the z bit, vector = -get_translation_vector(cid, child_level).
-    ops='csl' uses the device l2l table (== the M2M table), ops='fixed' the
-    corrected gen_l2l_table_fixed()."""
-    tb = (tables or load_tables())["l2l" if ops == "csl" else "l2l_fixed"]
+    The L2L shifts copy the parent's local expansion to every child column;
+    each then applies the z-local L2L with its own plane bits and the z bit,
+    vector = -get_translation_vector(cid, child_level), table fmm_tables'
+    L2L."""
+    tb = load_tables()["l2l"]
     child_level = parent_level + 1
     vh = _child_vec_harmonics(child_level)
     n = l_child.shape[0]
@@ -730,10 +584,9 @@ def l2l_level(l_parent, l_child, parent_level, ops="csl", tables=None):
 
 
 # --------------------------------------------------------------------------
-# L2P  (pe.csl run_l2p)  and  P2P  (pe.csl p2p_self_and_zlocal /
-# apply_p2p_message)
+# L2P  (pe.csl L2P step)  and  P2P  (pe.csl p2p_accumulate)
 # --------------------------------------------------------------------------
-def l2p(binned, l_leaf, force_sign=+1):
+def l2p(binned, l_leaf):
     """Far-field (pot, fx, fy, fz) per slot: returns (C,C,C,maxb,4) f32
     [fx,fy,fz,pot] indexed [cx,cy,cz,slot]."""
     cells, counts, _ = binned
@@ -751,8 +604,6 @@ def l2p(binned, l_leaf, force_sign=+1):
         ddz = bod[:, 2] - cc[ix[:, 2]]
         L = l_leaf[ix[:, 0], ix[:, 1], ix[:, 2]]
         pot, fx, fy, fz = evaluate_l2p(ddx, ddy, ddz, L)
-        if force_sign < 0:          # diagnostic: use +grad(phi) instead
-            fx, fy, fz = -fx, -fy, -fz
         out[ix[:, 0], ix[:, 1], ix[:, 2], b] = np.stack([fx, fy, fz, pot], 1)
     return out
 
@@ -800,8 +651,9 @@ def _p2p_dir_offsets():
 def p2p(binned, forces):
     """Near field, accumulated into forces (C,C,C,maxb,4) in place.
     First the self + Z-local part (one partial per target over source cells
-    tz-1, tz, tz+1 of the same column), then one message per plane neighbour
-    (dir8 order) with one partial per (remote source cell, target cell)."""
+    tz-1, tz, tz+1 of the same column), then one partial per plane neighbour
+    (dir8 order) and (source cell, target cell). The device sums the same pairs
+    in its sweep order: equal up to f32 rounding."""
     cells, counts, _ = binned
     nb = cells.shape[3]
     slot = np.arange(nb)
@@ -867,9 +719,9 @@ def p2p(binned, forces):
 
 
 # --------------------------------------------------------------------------
-# E2 (D39, P = 4): the degree-(P + 1) row of the level-2 locals
+# src-opt/ at P = 4 (E2, D39): the degree-(P + 1) row of the level-2 locals
 # --------------------------------------------------------------------------
-def m2l_hi_level(m, level, mode="correct", sign=+1):
+def m2l_hi_level(m, level):
     """The degree-(P + 1) row of the M2L at `level` (kernels.m2l_apply_hi):
     L_{P+1}^p = (-1)^n sum_{n,k} M_n^k W_{n+P+1}^{p+k}, W = irregular harmonics of
     (-x, y, -z) to degree 2P + 1, v = (x, y, z) = c_t - c_s. Returns
@@ -880,11 +732,11 @@ def m2l_hi_level(m, level, mode="correct", sign=+1):
     n = 1 << level
     hi = np.zeros((n, n, n, nh), dtype=f32)
     bs = BOX_SIZE_AT_LEVEL[level]
-    for d in interaction_offsets(level):
-        mask = _m2l_mask(level, d, mode)
+    for d in interaction_offsets():
+        mask = _m2l_mask(level, d)
         if not mask.any():
             continue
-        fx, fy, fz = get_physical_distances(*[sign * x for x in d], bs)
+        fx, fy, fz = get_physical_distances(*d, bs)
         w = compute_irregular_harmonics_2p(np.array([-fx], f32), np.array([fy], f32),
                                            np.array([-fz], f32), 2 * P + 1)[0].astype(np.float64)
 
@@ -953,39 +805,32 @@ def l2l_hi_level(hi_parent, l_child, parent_level):
 # --------------------------------------------------------------------------
 # Full pipeline
 # --------------------------------------------------------------------------
-def downward(mlev, mode="correct", sign=+1, m2l_ops="csl", l2l_ops="csl",
-             tables=None, e2=False):
+def downward(mlev, e2=False):
     """M2L at levels 2..TREE_H, then L2L 2 -> ... -> TREE_H.
-    Returns {L: l_L} for L = 2..TREE_H. e2 (P = 4, the device since D39): the
-    level-2 locals also get their degree-(P + 1) row, carried by L2L 2 -> 3."""
-    kw = dict(mode=mode, sign=sign, ops=m2l_ops, tables=tables)
-    llev = {L: m2l_level(mlev[L], L, None, **kw) for L in range(2, TREE_H + 1)}
+    Returns {L: l_L} for L = 2..TREE_H. e2 (src-opt/ at P = 4,
+    appliance_run.e2_fp16): the level-2 locals also get their degree-(P + 1)
+    row, carried by L2L 2 -> 3."""
+    llev = {L: m2l_level(mlev[L], L) for L in range(2, TREE_H + 1)}
     for L in range(2, TREE_H):
-        l2l_level(llev[L], llev[L + 1], L, l2l_ops, tables)
+        l2l_level(llev[L], llev[L + 1], L)
         if e2 and L == 2:
-            l2l_hi_level(m2l_hi_level(mlev[2], 2, mode, sign), llev[3], 2)
+            l2l_hi_level(m2l_hi_level(mlev[2], 2), llev[3], 2)
     return llev
 
 
-def fmm(bodies, mode="correct", sign=+1, m2l_ops="csl", l2l_ops="csl",
-        l2p_force_sign=+1, m2m_race=False, far=True, near=True, tables=None,
-        return_parts=False, max_bodies=MAX_BODIES_PE, e2=False):
-    """Full 2.5D FMM. Returns F (N,3) and pot (N,) f32 in input-body order.
-    forces = L2P (far) + P2P (near), in the device order (L2P first).
-
-    Defaults reproduce the device as written (m2l_ops='csl', l2l_ops='csl',
-    l2p_force_sign=+1 i.e. evaluate_l2p's -grad(phi)). The corrected
-    pipeline is m2l_ops='fixed', l2l_ops='fixed', l2p_force_sign=-1.
-    max_bodies: slots per cell (bin_bodies)."""
+def fmm(bodies, far=True, near=True, return_parts=False, max_bodies=MAX_BODIES_PE,
+        e2=False):
+    """Full 2.5D FMM with the device math. Returns F (N,3) and pot (N,) f32 in
+    input-body order. forces = L2P (far) + P2P (near), in the device order (L2P
+    first). max_bodies: slots per cell (bin_bodies); e2: as downward."""
     binned = bin_bodies(bodies, max_bodies)
     cells, counts, where = binned
     forces = np.zeros(cells.shape[:4] + (4,), dtype=f32)
     levs = None
     if far:
-        mlev = upward(p2m(binned), tables, device_race=m2m_race)
-        levs = downward(mlev, mode=mode, sign=sign, m2l_ops=m2l_ops,
-                        l2l_ops=l2l_ops, tables=tables, e2=e2)
-        forces += l2p(binned, levs[TREE_H], l2p_force_sign)
+        mlev = upward(p2m(binned))
+        levs = downward(mlev, e2=e2)
+        forces += l2p(binned, levs[TREE_H])
     if near:
         p2p(binned, forces)
     per = forces[where[:, 0], where[:, 1], where[:, 2], where[:, 3]]

@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """FMM operator tables (M2M / M2L / L2L), generated on the fly.
 
-Replaces fmm25d_data.pkl: the device and the NumPy reference (fmm_ref.py) both
-get their tables from device_tables(). The generators are the ones of the
-former gen_agendas25d.py (math part only; the routing agendas are obsolete).
+The device and the NumPy reference (fmm_ref.py) both get their tables from
+device_tables().
 
-Format of each table (host side; the device gets packed_entries, one u16 per entry):
+Format of each table (host side; src/ loads these arrays, src-opt/ packed_entries,
+one u16 per entry):
   offsets     u16[N_COEFFS+1]  CSR over target coefficients (m outer, l inner)
   *_indices   u16[n]           float index of the source coefficient (re part)
   v_indices   u16[n]           float index of the translation-vector harmonic
   signs       u32[n]           4 packed sign bits (rr, ri, ir, ii; 1 = negative)
 
-M2L (irregular harmonics) and L2L (its own table) are the corrected
-operators, validated against direct N-body in fmm_ref.py.
+M2L (irregular harmonics) and L2L (regular harmonics) are validated against
+the direct N-body sum through fmm_ref.py.
 
 The expansion order is a module setting: set_order(P) (default 4).
 """
@@ -104,7 +104,7 @@ def _src_signs(k):
 
 def gen_m2l_tables():
     """M2L for v_buf = IRREGULAR solid harmonics I(v) of order 2P
-    (same harmonics as kernels.csl translate_m2l), v = c_target - c_source:
+    (the harmonics of the kernels.csl M2L), v = c_target - c_source:
         L_j^p = (-1)^j sum_{n,k} M_n^k conj(I_{n+j}^{p+k}(v))
     in the normalisation of the device recurrences (see fmm_ref.py).
     N_COEFFS * (P+1)^2 entries (375 for P = 4). Validated end to end against
@@ -129,35 +129,12 @@ def gen_m2l_tables():
     return _flatten(target)
 
 
-def gen_m2l_tables_regular():
-    """FORMER device M2L table (regular harmonics): mathematically wrong, kept
-    only so fmm_ref.py can reproduce older runs (ops='csl')."""
-    target = {(l, m): [] for l in range(P + 1) for m in range(l + 1)}
-    for n in range(P + 1):
-        for k in range(-n, n + 1):
-            si = get_mem_idx(n, abs(k))
-            if k < 0: csr, csi = parity_sign(k), -parity_sign(k)
-            else:     csr, csi = 1.0, 1.0
-            for v_l in range(2 * P + 1):
-                for v_m in range(-v_l, v_l + 1):
-                    l_f, m_f = v_l - n, k + v_m
-                    if l_f < 0 or l_f > P: continue
-                    if m_f < 0 or m_f > l_f: continue
-                    vi = get_v_mem_idx(v_l, abs(v_m))
-                    if v_m < 0: vsr, vsi = parity_sign(v_m), -parity_sign(v_m)
-                    else:       vsr, vsi = 1.0, 1.0
-                    target[(l_f, m_f)].append((si, vi,
-                        pack_signs(csr * vsr, -(csi * vsi), csr * vsi, csi * vsr)))
-    return _flatten(target)
-
-
 def gen_l2l_tables():
     """L2L for v_buf = REGULAR solid harmonics R(w) of order P, w = child centre
     - parent centre (the negated get_translation_vector used by l2l_z_local):
         Lc_n^k = sum_{j>=n, p} Lp_j^p R_{j-n}^{p-k}(w)
     105 entries for P = 4. Validated end to end against direct N-body in
-    fmm_ref.py.
-    (The former table was the M2M one, which maps to HIGHER orders.)"""
+    fmm_ref.py."""
     target = {(l, m): [] for l in range(P + 1) for m in range(l + 1)}
     for n in range(P + 1):
         for k in range(n + 1):
@@ -218,7 +195,7 @@ def packed_entries(op):
 
 def device_tables():
     """dict op -> table dict, op in m2m (key child_indices), m2l and l2l (key
-    source_indices). Same layout the former pickle had under data['math']."""
+    source_indices)."""
     global _CACHE
     if _CACHE is None:
         _CACHE = {"m2m": _pack(gen_m2m_tables(), "child_indices"),
@@ -227,7 +204,7 @@ def device_tables():
         if P == 4:
             _CACHE["l2l_hi"] = _pack(gen_l2l_hi_tables(), "source_indices")
             # M2M_N_ENTRIES / L2L_N_ENTRIES (constants.csl); the M2L table is
-            # fmm_ref's: the device has none (kernels.translate_m2l)
+            # fmm_ref's: the device has none (kernels.csl m2l_apply)
             n = table_sizes()
             assert n == {"m2m": 92, "m2l": 375, "l2l": 105, "l2l_hi": 85}, n
     return _CACHE
