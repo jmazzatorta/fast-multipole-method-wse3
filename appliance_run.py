@@ -4,8 +4,9 @@ appliance_run.py — Runner for the FMM-2.5D benchmark on CS-3 (appliance mode).
 
 Flow:
   1. Resolve artifact from compiled/<LABEL>/, extract to extracted/<LABEL>/.
-  2. Read C (= cells_per_side), the expansion order P (order_p), ZP (2**zp_log
-     leaf cells per PE) and max_bodies_pe from out/out.json and configure
+  2. Read the device version (variant: plain = src/, opt = src-opt/), C (=
+     cells_per_side), the expansion order P (order_p), ZP (2**zp_log leaf
+     cells per PE) and max_bodies_pe from out/out.json and configure
      zmp_tables (and fmm_passes), fmm_tables and fmm_ref.
   3. Build the operator tables (fmm_tables.py).
   4. Bin bodies per PE: cell (x, y, z) -> PE of pe_map.py (ZP cells per PE).
@@ -47,6 +48,7 @@ from cerebras.sdk.client import SdkRuntime
 from cerebras.appliance.pb.sdk.sdk_common_pb2 import MemcpyDataType, MemcpyOrder
 
 FLOATS_PER_BODY = 4
+VARIANTS = ("plain", "opt")     # index = layout.csl param `variant` (appliance_compile.py --variant)
 
 
 class Tee:
@@ -657,6 +659,7 @@ def main():
     out_dir_ex = ensure_extracted(artifact, args.extracted_dir, args.label)
     with open(os.path.join(out_dir_ex, "out.json")) as f:
         compile_data = json.load(f)
+    variant = VARIANTS[int(compile_data["params"]["variant"])]
     C = int(compile_data["params"]["cells_per_side"])
     P = int(compile_data["params"]["order_p"])
     zp = 1 << int(compile_data["params"]["zp_log"])
@@ -746,6 +749,7 @@ def main():
     print(f"  Domain : {C}^3 cells (C={C}, tree height {fmm_passes.TREE_H})")
     print(f"  PEs    : ZP {zp} cells per PE, {pmap.nk} per column (block {pmap.bw}x{pmap.bh}), "
           f"rectangle {rect[0]} x {rect[1]} = {total_pe} PE")
+    print(f"  Code   : {variant} ({'src/' if variant == 'plain' else 'src-opt/'})")
     print(f"  Order  : P = {P}")
     print(f"  Sweep  : M2L levels >= {sweep_lmin} (tree height + 1 = none)")
     print(f"  max_bodies_pe : {max_bodies_pe}")
@@ -954,7 +958,7 @@ def main():
         # Save what came off the device, so the verification can be re-run
         # offline: python appliance_run.py --verify-only runs/<label>_runNN
         np.savez(os.path.join(run_dir, "device_data.npz"), bodies=bodies,
-                 C=C, order_p=P, zp=zp, blk_lbw=blk_lbw, sweep_lmin=sweep_lmin,
+                 variant=variant, C=C, order_p=P, zp=zp, blk_lbw=blk_lbw, sweep_lmin=sweep_lmin,
                  max_bodies_pe=max_bodies_pe,
                  **{f"stats_{k}": v for k, v in pass_stats.items()},
                  **{f"leaf_{k}": v for k, v in leaf_checkpoints.items()},

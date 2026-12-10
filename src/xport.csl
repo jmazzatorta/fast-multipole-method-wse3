@@ -1,0 +1,101 @@
+// xport.csl - the four static neighbour lanes (lane.csl) E, W, N, S of the lockstep
+// passes (pe.csl SWEEP and SHIFT): raw transfers, no header, no credit, no relay (D32;
+// the D17 store-and-forward transport this file held before is in the history of fmm/).
+//
+// Resources (memcpy keeps queues and microthreads 0 / 1):
+//   lane  colors  in queue / rx ut  out queue  tx ut
+//   E     3 / 4   2 / 2             2          6
+//   W     5 / 6   3 / 3             4          7
+//   N     7 / 8   4 / 4             3          6
+//   S     9 / 10  5 / 5             5          7
+// Two send microthreads shared by two output queues each (WSE-3): pe.csl runs at most one
+// send at a time.
+
+param px : u16;                 // column parity (pe_x % 2)
+param py : u16;                 // row parity (pe_y % 2)
+param max_len : u16;            // words of a lane's data slot
+param e_rx_id : local_task_id;
+param e_tx_id : local_task_id;
+param w_rx_id : local_task_id;
+param w_tx_id : local_task_id;
+param n_rx_id : local_task_id;
+param n_tx_id : local_task_id;
+param s_rx_id : local_task_id;
+param s_tx_id : local_task_id;
+
+const lane_e = @import_module("lane.csl", .{
+    .dir = 0, .parity = px, .color_even = @get_color(3), .color_odd = @get_color(4),
+    .iq_id = 2, .oq_id = 2, .rx_ut_id = 2, .tx_ut_id = 6, .max_len = max_len,
+    .rx_task_id = e_rx_id, .tx_task_id = e_tx_id,
+});
+const lane_w = @import_module("lane.csl", .{
+    .dir = 1, .parity = px, .color_even = @get_color(5), .color_odd = @get_color(6),
+    .iq_id = 3, .oq_id = 4, .rx_ut_id = 3, .tx_ut_id = 7, .max_len = max_len,
+    .rx_task_id = w_rx_id, .tx_task_id = w_tx_id,
+});
+const lane_n = @import_module("lane.csl", .{
+    .dir = 2, .parity = py, .color_even = @get_color(7), .color_odd = @get_color(8),
+    .iq_id = 4, .oq_id = 3, .rx_ut_id = 4, .tx_ut_id = 6, .max_len = max_len,
+    .rx_task_id = n_rx_id, .tx_task_id = n_tx_id,
+});
+const lane_s = @import_module("lane.csl", .{
+    .dir = 3, .parity = py, .color_even = @get_color(9), .color_odd = @get_color(10),
+    .iq_id = 5, .oq_id = 5, .rx_ut_id = 5, .tx_ut_id = 7, .max_len = max_len,
+    .rx_task_id = s_rx_id, .tx_task_id = s_tx_id,
+});
+
+const DIR_E : u16 = 0;
+const DIR_W : u16 = 1;
+const DIR_N : u16 = 2;
+const DIR_S : u16 = 3;
+
+// The data slot of lane d (a sweep / shift buffer of pe.csl).
+fn xp_slot(d: u16) [*]u32 {
+    if (d == DIR_E) return lane_e.lane_slot();
+    if (d == DIR_W) return lane_w.lane_slot();
+    if (d == DIR_N) return lane_n.lane_slot();
+    return lane_s.lane_slot();
+}
+
+// n words into dst from the neighbour behind lane d (data travelling d).
+fn xp_raw_recv(d: u16, dst: [*]u32, n: u16) void {
+    if (d == DIR_E) {
+        lane_e.lane_recv(dst, n);
+    } else if (d == DIR_W) {
+        lane_w.lane_recv(dst, n);
+    } else if (d == DIR_N) {
+        lane_n.lane_recv(dst, n);
+    } else {
+        lane_s.lane_recv(dst, n);
+    }
+}
+
+// n words from src to the neighbour in direction d.
+fn xp_raw_send(d: u16, src: [*]u32, n: u16) void {
+    if (d == DIR_E) {
+        lane_e.lane_send(src, n);
+    } else if (d == DIR_W) {
+        lane_w.lane_send(src, n);
+    } else if (d == DIR_N) {
+        lane_n.lane_send(src, n);
+    } else {
+        lane_s.lane_send(src, n);
+    }
+}
+
+// From the tx task of lane d: true if a send was in flight on it.
+fn xp_raw_tx_done(d: u16) bool {
+    if (d == DIR_E) return lane_e.lane_tx_done();
+    if (d == DIR_W) return lane_w.lane_tx_done();
+    if (d == DIR_N) return lane_n.lane_tx_done();
+    return lane_s.lane_tx_done();
+}
+
+fn xp_lane_tx_errors() u16 {
+    return lane_e.lane_tx_errors() + lane_w.lane_tx_errors() + lane_n.lane_tx_errors()
+           + lane_s.lane_tx_errors();
+}
+
+comptime {
+    @comptime_assert(px < 2 and py < 2);
+}

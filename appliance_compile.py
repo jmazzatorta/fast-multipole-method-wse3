@@ -12,22 +12,26 @@ of C cells along Z is cut into C / ZP chunks of ZP cells, one per PE, laid out
 by pe_map.py: rectangle (C * BW) x (C * BH) PEs. --zp C (the default) is one PE
 per column, the C x C mesh.
 
+The device code comes in two versions (--variant, required): plain (src/, the
+readable one) and opt (src-opt/, the optimized one). The variant is also a
+compile-time parameter of layout.csl, so the runner reads it back from out.json.
+
 Usage:
-    python3 appliance_compile.py CELLS_PER_SIDE MAX_BODIES_PE [--P ORDER] [--zp ZP] --label LABEL
+    python3 appliance_compile.py CELLS_PER_SIDE MAX_BODIES_PE --variant plain|opt [--P ORDER] [--zp ZP] --label LABEL
 
 Examples (C=16, up to 8 bodies/cell, P=4 / C=32, MB4, P=4 / C=16, P=5 / 32^3
 with 8 cells per PE = 64 x 64 PEs):
-    python3 appliance_compile.py 16 8 --label C16_MB8
-    python3 appliance_compile.py 32 4 --label C32_MB4
-    python3 appliance_compile.py 16 8 --P 5 --label C16_MB8_P5
-    python3 appliance_compile.py 32 4 --zp 8 --label C32_MB4_Z8
+    python3 appliance_compile.py 16 8 --variant plain --label C16_MB8
+    python3 appliance_compile.py 32 4 --variant opt --label C32_MB4
+    python3 appliance_compile.py 16 8 --variant plain --P 5 --label C16_MB8_P5
+    python3 appliance_compile.py 32 4 --variant opt --zp 8 --label C32_MB4_Z8
 
 Output (in ./compiled/<LABEL>/):
     artifact_path.json, cs_<hash>.tar.gz, out/, compile.log, compile_meta.json
 
 The compile runs from a STAGING directory (<staging-dir>/<label>/) holding only
-the *.csl files of --source-dir: the SDK uploads the whole app directory, so
-compiling from the repository root would also ship compiled/, runs/...
+the *.csl files of the variant's directory: the SDK uploads the whole app
+directory, so compiling from the repository root would also ship compiled/, runs/...
 """
 import argparse
 import datetime
@@ -45,6 +49,9 @@ from cerebras.sdk.client import SdkCompiler
 
 WSE3_FABRIC_DIMS = os.environ.get("CSL_FABRIC_DIMS", "762,1172")
 WSE3_FABRIC_OFFSETS = "4,1"     # default; --offsets X,Y moves the rectangle
+HERE = os.path.dirname(os.path.abspath(__file__))
+# --variant -> (source directory, layout.csl param `variant`)
+VARIANTS = {"plain": ("src", 0), "opt": ("src-opt", 1)}
 
 
 class Tee:
@@ -66,6 +73,8 @@ def main():
                         help="C: domain side in leaf cells (power of 2).")
     parser.add_argument("max_bodies_pe", type=int,
                         help="Max bodies per leaf cell.")
+    parser.add_argument("--variant", required=True, choices=sorted(VARIANTS),
+                        help="device version: plain (src/) or opt (src-opt/)")
     parser.add_argument("--P", type=int, default=4, help="expansion order (default 4)")
     parser.add_argument("--block-lbw", type=int, default=None,
                         help="log2 of the width of the block of PEs of a column "
@@ -85,8 +94,6 @@ def main():
     parser.add_argument("--label", required=True,
                         help="Config label (e.g. C16_MB8). Output -> ./compiled/<label>/.")
     parser.add_argument("--aliases", default="")
-    parser.add_argument("--source-dir", default=".",
-                        help="Directory containing layout.csl and pe.csl.")
     parser.add_argument("--top-file", default="layout.csl")
     parser.add_argument("--compiled-dir", default="compiled")
     parser.add_argument("--staging-dir", default="staging")
@@ -117,8 +124,9 @@ def main():
     if os.path.exists(stage):
         shutil.rmtree(stage)
     os.makedirs(stage)
-    csl_files = sorted(glob.glob(os.path.join(args.source_dir, "*.csl")))
-    assert csl_files, f"no .csl in {args.source_dir}"
+    source_dir = os.path.join(HERE, VARIANTS[args.variant][0])
+    csl_files = sorted(glob.glob(os.path.join(source_dir, "*.csl")))
+    assert csl_files, f"no .csl in {source_dir}"
     for f in csl_files:
         shutil.copy(f, stage)
 
@@ -151,6 +159,7 @@ def main():
         f"--arch=wse3 "
         f"--fabric-dims={WSE3_FABRIC_DIMS} "
         f"--fabric-offsets={args.offsets} "
+        f"--params=variant:{VARIANTS[args.variant][1]} "
         f"--params=cells_per_side:{C} "
         f"--params=max_bodies_pe:{args.max_bodies_pe} "
         f"--params=tree_h:{tree_h} "
@@ -180,7 +189,7 @@ def main():
     print(f"  Label         : {args.label}")
     if args.aliases:
         print(f"  Aliases       : {args.aliases}")
-    print(f"  Source dir    : {args.source_dir}")
+    print(f"  Variant       : {args.variant}  (source {source_dir})")
     print(f"  Staging dir   : {stage}  ({', '.join(os.path.basename(f) for f in csl_files)})")
     print(f"  Top file      : {args.top_file}")
     print(f"  Arch          : wse3 (hardware)")
@@ -257,6 +266,7 @@ def main():
         "config": {
             "cells_per_side": C,
             "max_bodies_pe": args.max_bodies_pe,
+            "variant": args.variant,
             "P": args.P,
             "tree_h": tree_h,
             "zp": zp,

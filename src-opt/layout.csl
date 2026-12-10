@@ -31,6 +31,9 @@ param blk_lbh : u16;
 // SHIFT, D32); max(2, tree_h - zp_log), or tree_h - zp_log + 1 (D43: boxes ZP tall compacted too).
 param sweep_lmin : u16;
 const cell_size : f32 = prob_range / @as(f32, cells_per_side);
+// Device version, set by appliance_compile.py --variant (0 plain = src/, 1 optimized = src-opt/): the host
+// reads it back from out.json; building this directory with the other value stops here.
+param variant : u16;
 
 // --- Memcpy streaming colors (host <-> device) ---
 param MEMCPY_H2D_ID : i16;
@@ -49,6 +52,7 @@ const memcpy_mod = @import_module("<memcpy/get_params>", .{
 });
 
 comptime {
+    @comptime_assert(variant == 1);                     // src-opt/ is the optimized version
     @comptime_assert((@as(u16, 1) << tree_h) == cells_per_side);
     @comptime_assert(rect_w >= 3 and rect_h >= 3);      // barrier.csl
     @comptime_assert((@as(u16, 1) << (zp_log + blk_lbw + blk_lbh)) == cells_per_side);

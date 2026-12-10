@@ -1,0 +1,103 @@
+// lane.csl - one static neighbour lane (one direction): raw transfers between this PE's
+// core and the neighbour's core in direction `dir`, for the lockstep passes of pe.csl (SWEEP,
+// SHIFT). Imported four times by xport.csl.
+//
+// Hardware message passing merges two messages on some links, horizontal and vertical,
+// also one-row hops crossing head-on (measured on the CS-3 systems at ALCF); static
+// neighbour routes do not.
+//
+// A transfer is n words from or into any address, with no header: both ends know it from
+// their position (pe.csl). One send and one receive at a time on a lane; lanes may share a
+// send microthread (WSE-3) since the caller never starts two sends on it at once. The lane
+// also owns one data slot of max_len words, which pe.csl uses as a sweep / shift buffer.
+//
+// Colors by parity: a PE sends on the color of its parity and receives on the other one,
+// so sender-out == receiver-in on every hop. Parity = column parity for E / W lanes, row
+// parity for N / S lanes.
+
+param dir : u16;                // 0 E, 1 W, 2 N, 3 S: direction of travel (sends)
+param parity : u16;             // pe_x % 2 for E / W, pe_y % 2 for N / S
+param color_even : color;
+param color_odd : color;
+param iq_id : u16;
+param oq_id : u16;
+param rx_ut_id : u16;              // receive microthread: this lane only
+param tx_ut_id : u16;              // send microthread: may be shared with another lane
+param max_len : u16;               // words of the data slot
+param rx_task_id : local_task_id;  // activated when a receive completes
+param tx_task_id : local_task_id;  // activated when a send completes
+
+const c_out : color = if (parity == 0) color_even else color_odd;
+const c_in : color = if (parity == 0) color_odd else color_even;
+const iq = @get_input_queue(iq_id);
+const oq = @get_output_queue(oq_id);
+const RX_UT = @get_ut_id(rx_ut_id);
+const TX_UT = @get_ut_id(tx_ut_id);
+
+const out_dsd = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq });
+const in_dsd = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = iq });
+
+var dummy = @zeros([1]u32);
+var slot = @zeros([max_len]u32);
+
+fn lane_slot() [*]u32 { return @ptrcast([*]u32, &slot[0]); }
+
+// --- Send -------------------------------------------------------------------
+var tx_busy : bool = false;
+var tx_errors : u16 = 0;
+
+fn lane_tx_errors() u16 { return tx_errors; }
+
+// n words from src to the neighbour; src must not change until lane_tx_done().
+fn lane_send(src_ptr: [*]u32, n: u16) void {
+    if (tx_busy) {
+        tx_errors += 1;
+        return;
+    }
+    tx_busy = true;
+    var src = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> dummy[i] });
+    src = @set_dsd_base_addr(src, src_ptr);
+    src = @set_dsd_length(src, n);
+    const dst = @set_dsd_length(out_dsd, n);
+    @mov32(dst, src, .{ .async = true, .ut_id = TX_UT, .activate = tx_task_id });
+}
+
+// Call from the task bound to tx_task_id: true if a send was in flight (now out).
+fn lane_tx_done() bool {
+    if (!tx_busy) {
+        tx_errors += 1;
+        return false;
+    }
+    tx_busy = false;
+    return true;
+}
+
+// --- Receive ----------------------------------------------------------------
+// n words from the neighbour into dst; the task bound to rx_task_id runs when they are in.
+fn lane_recv(dst_ptr: [*]u32, n: u16) void {
+    var mem = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> dummy[i] });
+    mem = @set_dsd_base_addr(mem, dst_ptr);
+    mem = @set_dsd_length(mem, n);
+    const fab = @set_dsd_length(in_dsd, n);
+    @mov32(mem, fab, .{ .async = true, .ut_id = RX_UT, .activate = rx_task_id });
+}
+
+comptime {
+    @comptime_assert(dir < 4);
+    @comptime_assert(max_len >= 1 and max_len < 4096);
+    if (dir == 0) {
+        @set_local_color_config(c_out, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+        @set_local_color_config(c_in, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+    } else if (dir == 1) {
+        @set_local_color_config(c_out, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ WEST } } });
+        @set_local_color_config(c_in, .{ .routes = .{ .rx = .{ EAST }, .tx = .{ RAMP } } });
+    } else if (dir == 2) {
+        @set_local_color_config(c_out, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ NORTH } } });
+        @set_local_color_config(c_in, .{ .routes = .{ .rx = .{ SOUTH }, .tx = .{ RAMP } } });
+    } else {
+        @set_local_color_config(c_out, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ SOUTH } } });
+        @set_local_color_config(c_in, .{ .routes = .{ .rx = .{ NORTH }, .tx = .{ RAMP } } });
+    }
+    @initialize_queue(iq, .{ .color = c_in });
+    @initialize_queue(oq, .{ .color = c_out });
+}
