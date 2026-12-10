@@ -108,6 +108,12 @@ def h2d_bcast_u16(runner, sym, arr_u16, rect):
     _h2d(runner, sym, lambda y0, h: np.broadcast_to(a, (h, rect[0], len(a))),
          rect, len(a), MemcpyDataType.MEMCPY_16BIT)
 
+def h2d_bcast_u32(runner, sym, arr_u32, rect):
+    """u32 device buffer, broadcast (the plain version's packed signs)."""
+    a = arr_u32.astype(np.uint32)
+    _h2d(runner, sym, lambda y0, h: np.broadcast_to(a, (h, rect[0], len(a))),
+         rect, len(a), MemcpyDataType.MEMCPY_32BIT)
+
 def h2d_per_pe_u32(runner, sym, tensor, rect, words_per_pe):
     t = tensor.reshape(rect[1], rect[0], words_per_pe)
     _h2d(runner, sym, lambda y0, h: t[y0:y0 + h], rect, words_per_pe,
@@ -120,8 +126,8 @@ def d2h_per_pe_f32(runner, sym, rect, words_per_pe):
     return _d2h(runner, sym, rect, words_per_pe, np.float32)
 
 def d2h_per_pe_f32_halves(runner, sym, rect, words_per_pe):
-    """f32 words behind an f16 symbol (K6: the forces in the fp16 W5 storage): 2 halves per word, read as
-    MEMCPY_16BIT (one u32 per half, zero-extended), low half first."""
+    """f32 words behind an f16 symbol (opt, K6: the forces in the fp16 W5 storage): 2 halves per word, read
+    as MEMCPY_16BIT (one u32 per half, zero-extended), low half first."""
     h = _d2h(runner, sym, rect, 2 * words_per_pe, np.uint32, MemcpyDataType.MEMCPY_16BIT) & 0xFFFF
     return (h[..., 0::2] | (h[..., 1::2] << 16)).astype(np.uint32).view(np.float32)
 
@@ -236,6 +242,15 @@ def direct_nbody(bodies, targets):
 # ===========================================================================
 # Pass verification
 # ===========================================================================
+def e2_fp16():
+    """The optimized version at P = 4 (src-opt/: E2 and K6 are P = 4 blocks): the level-2 locals carry
+    their degree-(P + 1) row (fmm_ref downward e2) and the M2L apply is fp16 (leaf check tolerance).
+    The plain version, and opt at any other P, have neither."""
+    import fmm_ref
+    import zmp_tables as Z
+    return Z.VARIANT == "opt" and fmm_ref.P == 4
+
+
 def _n_near(nb):
     """(nb,) number of indices j in [0, nb) with |i - j| <= 1, for each i."""
     i = np.arange(nb)
@@ -347,9 +362,9 @@ def compare_leaf(l_dev, ref, counts, C, what):
     PASS criterion: max |device - ref| / (max |ref| of that PE) <= 1e-5. f32
     summation in a different order gives ~1e-7..6e-6 on this scale, while a
     lost, duplicated or corrupted message changes a whole M2L contribution and
-    shows up at >= 1e-3 of the PE max. At P = 4 the M2L apply is fp16 (K6, D42):
-    5e-4 (measured 08/12, K32 / K32Z2: median 6-7e-5, max 1.6e-4 per PE), still
-    half the 1e-3 of a lost or corrupted contribution.
+    shows up at >= 1e-3 of the PE max. With an fp16 M2L apply (opt at P = 4, K6,
+    D42, e2_fp16): 5e-4 (measured 08/12, K32 / K32Z2: median 6-7e-5, max 1.6e-4
+    per PE), still half the 1e-3 of a lost or corrupted contribution.
     Also printed (informational): the error per coefficient, each scaled by its
     own max over z. With the current (wrong) M2L operator the terms reach 1e16
     and cancel down to ~1e8 in some coefficients, so that view is dominated by
@@ -366,7 +381,7 @@ def compare_leaf(l_dev, ref, counts, C, what):
         return True
     pe_max = np.abs(r4).max(axis=(2, 3), keepdims=True) + 1e-30
     rel_pe = (np.abs(d4 - r4) / pe_max).max(axis=(2, 3))
-    tol = 5e-4 if fmm_ref.P == 4 else 1e-5
+    tol = 5e-4 if e2_fp16() else 1e-5
     ok = bool(rel_pe.max() <= tol)
     wy, wx = np.unravel_index(int(np.argmax(rel_pe)), rel_pe.shape)
     print(f"  l_leaf {what}: error / column max: max {rel_pe.max():.3e} at column (x,y)=({wx},{wy}), "
@@ -506,7 +521,7 @@ def verify_passes(pass_stats, leaf_checkpoints, bodies, C, max_bodies_pe, sample
                 mlev = fmm_ref.upward(fmm_ref.p2m(binned))
                 ref = fmm_ref.to_device_layout(
                     fmm_ref.downward(mlev, m2l_ops="fixed", l2l_ops="fixed",
-                                     e2=fmm_ref.P == 4)[fmm_ref.TREE_H])
+                                     e2=e2_fp16())[fmm_ref.TREE_H])
                 allok &= compare_leaf(leaf, ref, binned[1], C, f"after {name}")
     except Exception as e:
         allok = False
@@ -561,13 +576,13 @@ def print_tsc(tsc):
 # ===========================================================================
 # Main
 # ===========================================================================
-def configure_order(C, P, zp, lbw=None, sweep_lmin=None):
+def configure_order(C, P, zp, lbw=None, sweep_lmin=None, *, variant):
     """Configure the host modules for mesh side C, expansion order P, ZP cells
-    per PE, block width 2**lbw and lowest swept M2L level (the values the program
-    was compiled with)."""
+    per PE, block width 2**lbw, lowest swept M2L level and device version
+    (plain / opt: the values the program was compiled with)."""
     import fmm_ref
     import zmp_tables
-    zmp_tables.configure(C, P, zp, lbw, sweep_lmin)  # also fmm_passes
+    zmp_tables.configure(C, P, zp, lbw, sweep_lmin, variant=variant)  # also fmm_passes
     fmm_ref.set_order(P)          # also sets fmm_tables' order
     fmm_ref.set_mesh(C)
 
@@ -625,6 +640,9 @@ def main():
     parser.add_argument("--verify-only", default=None, metavar="RUN_DIR",
                         help="re-run the verification on RUN_DIR/device_data.npz "
                              "(no device needed)")
+    parser.add_argument("--variant", default=None, choices=VARIANTS,
+                        help="--verify-only of a run saved before the split (no variant in its "
+                             "device_data.npz): the device version it ran")
     args = parser.parse_args()
     if args.one_launch and not args.no_leaf_check:
         parser.error("--one-launch needs --no-leaf-check")
@@ -634,11 +652,19 @@ def main():
     MEMCPY_MAX_BYTES = args.memcpy_max_kib << 10
     if args.verify_only:
         d = np.load(os.path.join(args.verify_only, "device_data.npz"))
+        if "variant" in d.files:
+            variant = str(d["variant"])
+            assert args.variant in (None, variant), f"--variant {args.variant}: the run is {variant}"
+        elif args.variant is None:
+            parser.error("this device_data.npz has no variant (saved before the split): pass --variant")
+        else:
+            variant = args.variant
         # runs saved before GEN have no order_p (P = 4), before G no zp (ZP = C)
         configure_order(int(d["C"]), int(d["order_p"]) if "order_p" in d.files else 4,
                         int(d["zp"]) if "zp" in d.files else int(d["C"]),
                         int(d["blk_lbw"]) if "blk_lbw" in d.files else None,
-                        int(d["sweep_lmin"]) if "sweep_lmin" in d.files else None)
+                        int(d["sweep_lmin"]) if "sweep_lmin" in d.files else None,
+                        variant=variant)
         ps = {int(k[6:]): d[k] for k in d.files if k.startswith("stats_")}
         # leaf_<k>: l_leaf after pass k (l4_<k> in runs saved before GEN)
         cp = {int(k.split("_")[1]): d[k] for k in d.files
@@ -666,7 +692,8 @@ def main():
     blk_lbw = int(compile_data["params"]["blk_lbw"])
     # An artifact from before the sweep has no sweep_lmin: nothing swept.
     sweep_lmin = compile_data["params"].get("sweep_lmin")
-    configure_order(C, P, zp, blk_lbw, None if sweep_lmin is None else int(sweep_lmin))
+    configure_order(C, P, zp, blk_lbw, None if sweep_lmin is None else int(sweep_lmin),
+                    variant=variant)
     import zmp_tables
     sweep_lmin = zmp_tables.SWEEP_LMIN
     pmap = zmp_tables.MAP
@@ -766,8 +793,15 @@ def main():
     for nm in ("m2m", "l2l"):
         nc = int(compile_data["params"][f"{nm}_n_entries"])
         assert sizes[nm] == nc, f"{nm} table {sizes[nm]} entries != compiled {nc}: recompile"
-    # E2 (D39, P = 4): the l2l_hi table (85 entries, constants.csl L2L_HI_N_ENTRIES)
-    tables_bcast = ("m2m", "l2l", "l2l_hi") if "l2l_hi" in math else ("m2m", "l2l")
+    if variant == "plain":
+        for nm in ("m2m", "l2l"):
+            sg = math[nm]["signs"]
+            assert sg.dtype == np.uint32 and sg.max() <= 15, f"{nm} signs bad"
+        tables_bcast = ("m2m", "l2l")
+    else:
+        # packed u16 entries (D38); E2 (D39, P = 4): the l2l_hi table too (85 entries,
+        # constants.csl L2L_HI_N_ENTRIES)
+        tables_bcast = ("m2m", "l2l", "l2l_hi") if e2_fp16() else ("m2m", "l2l")
 
     print("[1/4] Binning bodies per PE...")
     bodies_flat, col_len, CELL_BLOCK = build_bodies_tensor(bodies, C, max_bodies_pe)
@@ -784,26 +818,22 @@ def main():
     try:
         with SdkRuntime(artifact, simulator=args.simulator,
                         disable_version_check=True) as runner:
-            sym = {
-                "bodies_col": runner.get_id("ptr_bodies_col"),
-                "forces_col": runner.get_id("ptr_forces_col"),
-                "fmm_done":   runner.get_id("ptr_fmm_done"),
-                "m2m_offsets": runner.get_id("ptr_m2m_offsets"),
-                "m2m_entries": runner.get_id("ptr_m2m_entries"),
-                "l2l_offsets": runner.get_id("ptr_l2l_offsets"),
-                "l2l_entries": runner.get_id("ptr_l2l_entries"),
-                "l2l_hi_offsets": runner.get_id("ptr_l2l_hi_offsets"),
-                "l2l_hi_entries": runner.get_id("ptr_l2l_hi_entries"),
-                "pass_stats": runner.get_id("ptr_pass_stats"),
-                "pass_stats_all": runner.get_id("ptr_pass_stats_all"),
-                "l_leaf": runner.get_id("ptr_l_leaf"),
-                "tsc_log": runner.get_id("ptr_tsc_log"),
-            }
+            sym = {nm: runner.get_id("ptr_" + nm)
+                   for nm in ("bodies_col", "forces_col", "fmm_done", "pass_stats",
+                              "pass_stats_all", "l_leaf", "tsc_log")}
             print("[3/4] Pushing data...")
-            # math tables (broadcast)
+            # math tables (broadcast): plain = index, vector index and u32 signs arrays
+            # (layout.csl of src/), opt = one packed u16 per entry (src-opt/, D38)
             for nm in tables_bcast:
-                h2d_bcast_u16(runner, sym[f"{nm}_offsets"], math[nm]["offsets"], rect)
-                h2d_bcast_u16(runner, sym[f"{nm}_entries"], fmm_tables.packed_entries(nm), rect)
+                h2d_bcast_u16(runner, runner.get_id(f"ptr_{nm}_offsets"), math[nm]["offsets"], rect)
+                if variant == "plain":
+                    idxkey = "child_indices" if nm == "m2m" else "source_indices"
+                    h2d_bcast_u16(runner, runner.get_id(f"ptr_{nm}_{idxkey}"), math[nm][idxkey], rect)
+                    h2d_bcast_u16(runner, runner.get_id(f"ptr_{nm}_v_indices"), math[nm]["v_indices"], rect)
+                    h2d_bcast_u32(runner, runner.get_id(f"ptr_{nm}_signs"), math[nm]["signs"], rect)
+                else:
+                    h2d_bcast_u16(runner, runner.get_id(f"ptr_{nm}_entries"),
+                                  fmm_tables.packed_entries(nm), rect)
 
             # bodies (per-PE)
             h2d_per_pe_u32(runner, sym["bodies_col"], bodies_flat, rect, col_len)
@@ -938,8 +968,9 @@ def main():
             # pull forces
             print("      pulling forces (d2h forces_col)...", flush=True)
             tf = time.time()
-            forces_3d = d2h_per_pe_f32_halves(runner, sym["forces_col"],
-                                              rect, zp * max_bodies_pe * FLOATS_PER_BODY)
+            nf = zp * max_bodies_pe * FLOATS_PER_BODY
+            forces_3d = (d2h_per_pe_f32(runner, sym["forces_col"], rect, nf) if variant == "plain"
+                         else d2h_per_pe_f32_halves(runner, sym["forces_col"], rect, nf))
             print(f"      forces d2h {time.time()-tf:.3f} s", flush=True)
     except Exception as e:
         err = repr(e)
@@ -973,9 +1004,10 @@ def main():
             if not ok and err is None:
                 err = "verification failed"
 
-    # The forces share their buffer with the M2L W5 copies (D37): they hold forces only once the last L2L pass
-    # completed (it prepares P2P, which zeroes them); before that the buffer holds M2L data, not saved.
-    if forces_3d is not None and STEP_L2P - 2 in completed:
+    # opt: the forces share their buffer with the M2L W5 copies (D37): they hold forces only once the last
+    # L2L pass completed (it prepares P2P, which zeroes them); before that the buffer holds M2L data, not
+    # saved. plain: an own buffer, zeroed by P2M.
+    if forces_3d is not None and (variant == "plain" or STEP_L2P - 2 in completed):
         np.save(os.path.join(run_dir, "forces_device.npy"), forces_3d)
         if s_phys is not None and STEP_L2P in completed:
             # (N, 4) fx, fy, fz, pot per body in the --bodies order, physical

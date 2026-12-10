@@ -88,9 +88,9 @@ def main():
                              "(default C: one PE per column)")
     parser.add_argument("--sweep-lmin", type=int, default=None,
                         help="lowest M2L level swept at its own pitch; the levels below are "
-                             "compacted. max(2, H - log2 ZP) (D32), or H - log2 ZP + 1 to "
-                             "compact the level of boxes ZP tall too (D43; pe.csl comptime); "
-                             "default: zmp_tables.default_sweep_lmin (D43 where it applies)")
+                             "compacted. max(2, H - log2 ZP) (D32); opt also H - log2 ZP + 1, "
+                             "the level of boxes ZP tall compacted too (D43; pe.csl comptime); "
+                             "default: zmp_tables.default_sweep_lmin of the variant")
     parser.add_argument("--label", required=True,
                         help="Config label (e.g. C16_MB8). Output -> ./compiled/<label>/.")
     parser.add_argument("--aliases", default="")
@@ -142,18 +142,21 @@ def main():
     import fmm_passes
     import fmm_tables
     import zmp_tables
-    zmp_tables.configure(C, args.P, zp, args.block_lbw, args.sweep_lmin)
-    hl = C.bit_length() - 1 - (zp.bit_length() - 1)
-    assert zmp_tables.SWEEP_LMIN in (max(2, hl), hl + 1 if hl + 1 > 2 else -1), \
-        f"--sweep-lmin {zmp_tables.SWEEP_LMIN}: the device accepts {max(2, hl)} or {hl + 1} (D43, if > 2)"
+    zmp_tables.configure(C, args.P, zp, args.block_lbw, args.sweep_lmin, variant=args.variant)
+    ok_lmin = zmp_tables.device_sweep_lmins(tree_h, pmap.lzp, args.variant)
+    assert zmp_tables.SWEEP_LMIN in ok_lmin, \
+        f"--sweep-lmin {zmp_tables.SWEEP_LMIN}: the {args.variant} device accepts {ok_lmin}"
     fmm_tables.set_order(args.P)
     tsz = fmm_tables.table_sizes()
-    for op in ("m2m", "l2l"):
-        fmm_tables.packed_entries(op)   # raises if the order's indices do not fit the u16 entries (P > 6)
-    if args.P == 4:
-        # E2 (D39): constants.csl L2L_HI_N_ENTRIES
-        assert tsz["l2l_hi"] == 85, f"l2l_hi table {tsz['l2l_hi']} entries != 85 of constants.csl"
-        fmm_tables.packed_entries("l2l_hi")
+    if args.variant == "opt":
+        for op in ("m2m", "l2l"):
+            fmm_tables.packed_entries(op)   # raises if the order's indices do not fit the u16 entries (P > 6)
+        if args.P == 4:
+            # E2 (D39): constants.csl L2L_HI_N_ENTRIES, and NODES2 level-2 boxes with their hi rows in one
+            # lane slot (constants.csl comptime: ZP <= C / 2)
+            assert tsz["l2l_hi"] == 85, f"l2l_hi table {tsz['l2l_hi']} entries != 85 of constants.csl"
+            fmm_tables.packed_entries("l2l_hi")
+            assert zp <= C // 2, f"opt at P = 4 needs ZP <= C / 2 (the level-2 hi rows), got ZP {zp}"
 
     cslc_opts = (
         f"--arch=wse3 "

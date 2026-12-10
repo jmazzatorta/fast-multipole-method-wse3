@@ -17,11 +17,15 @@ message table (the D17 tables this module generated before are in the history of
   M2L levels >= sweep_lmin and P2P: sweeps (sweep_walk, sweep_expected);
   M2L levels below it (boxes taller than ZP, or ZP tall with D43): compacted, gather + sweep + scatter
       (coarse_shifts; counted in sweep_expected);
-  M2 levels (m2_level, D40): broadcast + sweep on the 2 x 2 helper columns + reduce
+  M2 levels (m2_level, D40, opt only): broadcast + sweep on the 2 x 2 helper columns + reduce
       (m2_shifts; counted in sweep_expected);
   M2M and L2L: masked shifts (shift_phases, shift_expected).
 
-    python3 zmp_tables.py [MB] [C] [P] [ZP]     the expected counters per pass, totals
+The two device versions (VARIANTS: plain = src/, opt = src-opt/) share all of this except
+the M2 levels and the sweep_lmin rule (D43 / D44), which exist in opt only: configure()
+takes the variant and every opt-only feature tests VARIANT, never the order P.
+
+    python3 zmp_tables.py --variant=plain|opt [MB] [C] [P] [ZP]     the expected counters per pass, totals
 """
 import sys
 
@@ -31,32 +35,45 @@ import fmm_passes as S
 from pe_map import PeMap
 
 
+VARIANTS = ("plain", "opt")     # index = layout.csl param `variant`
+VARIANT = None
 ZP = 0
 MAP = None
 PES = []                # every PE, fabric (fx, fy), row-major
 SWEEP_LMIN = 0          # M2L levels >= this are swept at their own pitch, the others compacted
 
 
-def default_sweep_lmin(h, lzp):
-    """D43 where the level of boxes ZP tall exists (>= 2) and ZP is 2 or 8+ (measured on ZP 8 and 2); else D32.
-    ZP 4 keeps D32 (D44: 128^3 ZP4 lmin 5 is 0.5% faster than D43's 6, same forces)."""
-    return h - lzp + 1 if h - lzp >= 2 and lzp >= 1 and lzp != 2 else max(2, h - lzp)
+def default_sweep_lmin(h, lzp, variant):
+    """plain: max(2, H - log2 ZP) (D32), boxes taller than ZP compacted. opt: D43 where the level of boxes
+    ZP tall exists (>= 2) and ZP is 2 or 8+ (measured on ZP 8 and 2); else D32. ZP 4 keeps D32 (D44:
+    128^3 ZP4 lmin 5 is 0.5% faster than D43's 6, same forces)."""
+    if variant == "opt" and h - lzp >= 2 and lzp >= 1 and lzp != 2:
+        return h - lzp + 1
+    return max(2, h - lzp)
 
 
-def configure(c, p, zp, lbw=None, sweep_lmin=None):
+def device_sweep_lmins(h, lzp, variant):
+    """The sweep_lmin values the device of `variant` accepts (pe.csl comptime): D32's max(2, H - log2 ZP);
+    opt also H - log2 ZP + 1 when that is > 2 (D43)."""
+    d32 = max(2, h - lzp)
+    return (d32, h - lzp + 1) if variant == "opt" and h - lzp + 1 > 2 else (d32,)
+
+
+def configure(c, p, zp, lbw=None, sweep_lmin=None, *, variant):
     """Mesh side c, order p, zp leaf cells per PE (power of two, zp | c);
     lbw: log2 of the block width (pe_map.block_shape; default square-ish);
-    sweep_lmin: lowest M2L level swept at its own pitch; the levels below are compacted. Default
-    (D43, Jacopo 08/12): H - log2 zp + 1, the level whose boxes are exactly ZP tall compacted too,
-    when that level is >= 2 and zp is 2 or >= 8; otherwise (zp 1 or 4, D44) max(2, H - log2 zp)
-    (D32), which stays valid when passed explicitly."""
-    global ZP, MAP, PES, SWEEP_LMIN
+    sweep_lmin: lowest M2L level swept at its own pitch; the levels below are compacted
+    (default: default_sweep_lmin of the variant);
+    variant: the device version, plain (src/) or opt (src-opt/)."""
+    global VARIANT, ZP, MAP, PES, SWEEP_LMIN
+    assert variant in VARIANTS, variant
+    VARIANT = variant
     S.configure(c, p)
     assert zp & (zp - 1) == 0 and 1 <= zp <= c
     ZP = zp
     MAP = PeMap(c, c, c, zp, lbw)
     PES = [(fx, fy) for fy in range(MAP.height) for fx in range(MAP.width)]
-    SWEEP_LMIN = default_sweep_lmin(S.TREE_H, MAP.lzp) if sweep_lmin is None else sweep_lmin
+    SWEEP_LMIN = default_sweep_lmin(S.TREE_H, MAP.lzp, variant) if sweep_lmin is None else sweep_lmin
     # Every chunk of a holder column holds boxes on a swept level (pe.csl comptime).
     assert 2 <= SWEEP_LMIN <= S.TREE_H + 1 and SWEEP_LMIN + MAP.lzp >= S.TREE_H, \
         f"sweep_lmin {SWEEP_LMIN}: a swept level needs at least 1 box per PE"
@@ -84,9 +101,9 @@ def compacted(pi):
 
 
 def m2_level(lv):
-    """pe.csl m2_level (D40): a swept M2L level with at least 2 boxes per chunk, boxes at least
-    2 columns wide, level 3 or above: the 2 x 2 corner columns of each holder's square share it."""
-    return 3 <= lv < S.TREE_H and lv >= SWEEP_LMIN and S.TREE_H - lv < MAP.lzp
+    """src-opt/pe.csl m2_level (D40, opt only): a swept M2L level with at least 2 boxes per chunk, boxes
+    at least 2 columns wide, level 3 or above: the 2 x 2 corner columns of each holder's square share it."""
+    return VARIANT == "opt" and 3 <= lv < S.TREE_H and lv >= SWEEP_LMIN and S.TREE_H - lv < MAP.lzp
 
 
 def m2_helper(tz, dz):
@@ -445,12 +462,14 @@ def shift_expected(pi):
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    var = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--variant=")]
+    assert var, "--variant=plain|opt is required"
     mb = int(args[0]) if len(args) > 0 else 4
     c = int(args[1]) if len(args) > 1 else 32
     p = int(args[2]) if len(args) > 2 else 4
     zp = int(args[3]) if len(args) > 3 else 8
-    configure(c, p, zp)
-    print(f"C={c}  P={p}  ZP={zp}  NK={MAP.nk}  block {MAP.bw}x{MAP.bh}  sweep_lmin {SWEEP_LMIN}  "
+    configure(c, p, zp, variant=var[0])
+    print(f"{VARIANT}  C={c}  P={p}  ZP={zp}  NK={MAP.nk}  block {MAP.bw}x{MAP.bh}  sweep_lmin {SWEEP_LMIN}  "
           f"rectangle {MAP.width}x{MAP.height} = {len(PES)} PE  max_bodies_pe={mb}  "
           f"NPASS={S.NPASS}  P2P {S.p2p_cells(mb)} cells/piece")
     print(f"{'pass':7s} {'kind':9s} {'stops/ends':>10s} {'sends-h':>9s} {'sends-v':>9s} {'recv':>9s}")
